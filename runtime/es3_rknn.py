@@ -26,7 +26,9 @@ def rknn_run(rk, tensors):
     Outputs of these models come back in NCHW.
     """
     fmts = ["nchw" if getattr(t, "ndim", 0) == 4 else "nhwc" for t in tensors]  # only 4-D inputs carry a layout
-    out = rk.inference(inputs=list(tensors), data_format=fmts)
+    # rknnlite rewrites 4-D input buffers in place when a layout is given (measured:
+    # the roi array differs after the call), so every call gets fresh copies.
+    out = rk.inference(inputs=[np.ascontiguousarray(t) for t in tensors], data_format=fmts)
     return out if isinstance(out, (list, tuple)) else [out]
 
 
