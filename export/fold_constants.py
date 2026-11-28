@@ -8,6 +8,7 @@ Two rknn-toolkit2 / librknnrt 2.3.2 workarounds:
      librknnrt.so 2.3.2 does not implement (segfault in init_runtime on RK3588).
 Usage: fold_constants.py <in.onnx> <out.onnx>
 """
+import os
 import sys
 
 import numpy as np
@@ -206,11 +207,15 @@ def split_k_matmul(m, max_chunk=128):
     return done
 
 
-def fold(src, dst):
+def fold(src, dst, scale_attn=True):
     m = onnx.load(src)
     n_id, n_cast = drop_castlike(m)
-    n_attn = scale_linear_attention(m)
-    n_split = split_k_matmul(m)
+    # Only the PCS *encoder* (EfficientViT ReLU linear attention) needs the 2^-4
+    # input scaling; on softmax-attention graphs it misfires on FFN linear2
+    # (K=2048 MatMul fed by Relu) and corrupts numerics.
+    n_attn = scale_linear_attention(m) if scale_attn else 0
+    # split-K did not change the RK3588 error (the NPU exMatMul is the limit); off by default
+    n_split = split_k_matmul(m) if os.environ.get("ES3_SPLIT_K", "0") == "1" else 0
     g = m.graph
     keep, added = [], []
     for n in g.node:

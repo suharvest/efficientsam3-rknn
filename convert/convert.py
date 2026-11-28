@@ -34,7 +34,7 @@ def onnx_inputs(path):
     return out
 
 
-def convert(kind, platform, quantize, src_name, out_name):
+def convert(kind, platform, quantize, src_name, out_name, cpu_ops=(), target=None):
     src = os.path.join(MODELS, src_name)
     # rknn-toolkit2 2.3.2 (arm64, py3.12) fails with KeyError 'Constant' when the
     # graph still has Constant nodes; fold them into initializers first.
@@ -55,8 +55,18 @@ def convert(kind, platform, quantize, src_name, out_name):
     rknn = RKNN(verbose=False)
     # rknn.config returns (ret, msg) tuples; fail closed on any non-zero status.
     steps = []
+    extra = {}
+    if cpu_ops:  # run these ONNX node types on the CPU: op_target={node_index_in_onnx: 'cpu'}
+        onnx_m = onnx.load(src, load_external_data=False)
+        ids = [str(i) for i, n in enumerate(onnx_m.graph.node) if n.op_type in cpu_ops]
+        if not ids:
+            raise SystemExit(f"no ONNX nodes of type {cpu_ops} in {src}")
+        print(f"[{kind}] {len(ids)} ONNX nodes ({sorted(cpu_ops)}) -> CPU, indices {ids[:8]}...")
+        extra["op_target"] = {i: "cpu" for i in ids}
+    if target:
+        extra["target_platform"] = target
     steps.append(rknn.config(mean_values=None, std_values=None, target_platform=platform,
-                             optimization_level=3, float_dtype="float16"))
+                             optimization_level=3, float_dtype="float16", **extra))
     steps.append(rknn.load_onnx(model=src, inputs=None, input_size_list=size_list))
     dataset = None
     if quantize:
@@ -83,12 +93,14 @@ def main():
     ap.add_argument("--graphs", nargs="+", default=["encoder", "decoder"], choices=list(GRAPHS))
     ap.add_argument("--quantize", nargs="*", default=[], help="graphs to quantize to int8")
     ap.add_argument("--onnx", help="convert one arbitrary ONNX under models/ (overrides --graphs)")
+    ap.add_argument("--cpu-ops", default="", help="comma list of ONNX op types (e.g. MatMul) to run on CPU")
     ap.add_argument("--name", help="output base name for --onnx (default: file stem)")
     args = ap.parse_args()
     tag = "int8" if args.quantize else "fp16"
     if args.onnx:
         name = args.name or os.path.splitext(os.path.basename(args.onnx))[0]
-        convert(args.onnx, args.platform, False, os.path.basename(args.onnx), name)
+        convert(args.onnx, args.platform, False, os.path.basename(args.onnx), name,
+                cpu_ops=tuple(x for x in args.cpu_ops.split(",") if x))
         return 0
     for kind in args.graphs:
         variants = [("", GRAPHS[kind])] if kind == "encoder" else \

@@ -72,8 +72,8 @@ def inline_local_functions(proto, _counter=[0]):
                             raise SystemExit(f"{node.op_type}: missing attribute {ref}")
                         val = onnx.AttributeProto()
                         val.CopyFrom(call_attrs[ref])
+                        val.name = a.name  # keep body attr name (e.g. axis), value from call site
                         nb.attribute[i].CopyFrom(val)
-                        nb.attribute[i].name = ref
                 for i, name in enumerate(nb.input):
                     nb.input[i] = ren.get(name, pfx + name)
                 for i, name in enumerate(nb.output):
@@ -106,11 +106,26 @@ def lower_split_getitem(proto):
                         a.t if a.name == "value" else onnx.helper.make_tensor(
                             "t", onnx.TensorProto.INT64, [len(a.ints)] if a.name == "value_ints" else [],
                             a.ints if a.name == "value_ints" else [a.i]))
+    inits = {i.name: numpy_helper.to_array(i) for i in proto.graph.initializer}
     seqs, takes, drop = {}, {}, set()
     for n in proto.graph.node:
         if n.domain == TORCHLIB and n.op_type == "aten_split_with_sizes":
             dim = next((a.i for a in n.attribute if a.name == "dim"), 0)
             seqs[n.output[0]] = (n.input[0], [int(v) for v in np.atleast_1d(const[n.input[1]])], dim)
+            drop.add(id(n))
+        elif n.op_type == "SplitToSequence":  # inlined torch_lib aten_split
+            dim = next((a.i for a in n.attribute if a.name == "axis"), 0)
+            assert not any(a.name == "keepdims" and a.i == 0 for a in n.attribute)
+            split = np.atleast_1d(const.get(n.input[1], inits.get(n.input[1]))) if len(n.input) > 1 and n.input[1] else None
+            if split is None:  # split_size omitted -> halves; not expected here
+                raise SystemExit(f"SplitToSequence without split sizes: {n.name}")
+            if split.size == 1:
+                length = inits[n.input[0]].shape[dim]
+                reps, rem = divmod(int(length), int(split[0]))
+                sizes = [int(split[0])] * reps + ([rem] if rem else [])
+            else:
+                sizes = [int(v) for v in split]
+            seqs[n.output[0]] = (n.input[0], sizes, dim)
             drop.add(id(n))
         elif n.domain == TORCHLIB and n.op_type == "aten_getitem" and n.input[0] in seqs:
             takes.setdefault(n.input[0], []).append((int(np.asarray(const[n.input[1]]).reshape(-1)[0]), n.output[0]))
@@ -221,7 +236,11 @@ def export_dynamo_opset17(module, args, path, input_names, output_names,
             del n.attribute[:]
             n.attribute.extend(keep)
         elif n.op_type.startswith("Reduce") and len(n.input) > 1 and n.input[1]:
-            # 18: axes as input; 13 (opset 17): axes as attribute
+            # 18: axes as input; 13 (opset 17): axes as attribute -- but only for
+            # ops whose v13 schema still has the attribute (ReduceSum in this onnx
+            # build accepts axes only as an input; leave those nodes unchanged).
+            if "axes" not in onnx.defs.get_schema(n.op_type, 17, "").attributes:
+                continue
             axes = const_value(n.input[1])
             assert axes is not None, f"non-constant axes on {n.name}"
             keep = [a for a in n.attribute

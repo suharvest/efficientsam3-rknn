@@ -12,3 +12,4 @@ models/*.log
 models/rk_*.onnx
 models/*.json
 .tasks/
+data/

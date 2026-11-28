@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Verify pcs_geo_k{K} + pcs_grounding_k{K} ONNX against PyTorch forward_grounding.
+
+Cases: groceries.jpg box (375,205,445,335) K=1; truck.jpg tire box
+(425,600,700,875) K=1; groceries with two positive boxes K=2; K=2 graph with the
+second slot masked vs the K=1 baseline. Criteria: logits <=0.05, boxes <=0.005,
+presence <=0.05, top-5 mask IoU >=0.98. Writes models/golden_grounding.npz.
+"""
+import os
+import sys
+
+import numpy as np
+import onnxruntime as ort
+import torch
+from PIL import Image
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "upstream", "sam3"))
+sys.path.insert(0, os.path.join(ROOT, "export"))
+torch.set_num_threads(16)
+torch.manual_seed(0)
+np.random.seed(0)
+
+from es3_wrappers import build_model  # noqa: E402
+from grounding_numpy import (load_constants, masks_from_embeds,  # noqa: E402
+                             prepare_geo_inputs, scores_and_select)
+from sam3.model.sam3_image_processor import Sam3Processor  # noqa: E402
+
+CKPT = os.path.join(ROOT, "weights", "efficient_sam3_efficientvit_m_geo_ft.pt")
+PREFIXES = ("transformer.", "geometry_encoder.", "dot_prod_scoring.", "segmentation_head.")
+CASES = [
+    ("groceries_k1", "groceries.jpg", [(375, 205, 445, 335)], 1),
+    ("truck_k1", "truck.jpg", [(425, 600, 700, 875)], 1),
+    ("groceries_k2", "groceries.jpg", [(375, 205, 445, 335), (620, 320, 690, 420)], 2),
+    ("groceries_k2_masked", "groceries.jpg", [(375, 205, 445, 335)], 2),
+]
+
+
+def run_baseline(model, proc, img, boxes_px):
+    """PyTorch reference: capture forward_grounding outputs."""
+    captured = {}
+    orig = model.forward_grounding
+    def spy(**kw):
+        out = orig(**kw)
+        captured["out"] = {k: v.detach().clone() for k, v in out.items()
+                           if torch.is_tensor(v)}
+        return out
+    model.forward_grounding = spy
+    state = proc.set_image(img)
+    W, H = img.size
+    for x0, y0, x1, y1 in boxes_px:
+        proc.add_geometric_prompt([(x0 + x1) / 2 / W, (y0 + y1) / 2 / H,
+                                   (x1 - x0) / W, (y1 - y0) / H], True, state)
+    model.forward_grounding = orig
+    bo = state["backbone_out"]
+    fpn = [x.detach().float().numpy() for x in bo["backbone_fpn"]]
+    return captured["out"], fpn
+
+
+def run_onnx(sess_geo, sess_gr, fpn, boxes_cxcywh, const, k_slots):
+    gi = prepare_geo_inputs(boxes_cxcywh, np.ones(len(boxes_cxcywh), np.int64),
+                            fpn[2], const, k_slots)
+    geo_embeds = sess_geo.run(["geo_embeds"], gi)[0]
+    geo_mask = np.concatenate([gi["box_mask"], np.zeros((1, 1), np.float32)], 1)
+    inp = {"fpn0": fpn[0], "fpn1": fpn[1], "fpn2": fpn[2],
+           "img_pos": const["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :],
+           "txt_feats": const["language_features"],
+           "txt_mask": const["language_mask"],
+           "geo_embeds": geo_embeds, "geo_mask": geo_mask}
+    return sess_gr.run(["pred_logits", "pred_boxes", "presence", "mask_embeds",
+                        "pixel_embeds"], inp)
+
+
+def mask_iou(a, b):
+    inter = np.logical_and(a, b).sum()
+    union = np.logical_or(a, b).sum()
+    return inter / max(union, 1)
+
+
+def check_case(name, ref, onnx_out, golden):
+    logits, boxes, presence, mask_emb, pix = onnx_out
+    e_log = np.abs(logits - ref["pred_logits"].numpy()).max()
+    e_box = np.abs(boxes - ref["pred_boxes"].numpy()).max()
+    e_pre = np.abs(presence - ref["presence_logit_dec"].numpy()).max()
+    probs = 1 / (1 + np.exp(-ref["pred_logits"].numpy()[0, :, 0]))
+    probs = probs * (1 / (1 + np.exp(-ref["presence_logit_dec"].numpy()[0, 0])))
+    top5 = np.argsort(probs)[::-1][:5]
+    ref_masks = ref["pred_masks"].numpy()[0]
+    onnx_masks = masks_from_embeds(onnx_out[3], onnx_out[4])
+    ious = [mask_iou(onnx_masks[q] > 0, ref_masks[q] > 0) for q in top5]
+    ok = e_log <= 0.05 and e_box <= 0.005 and e_pre <= 0.05 and min(ious) >= 0.98
+    print(f"[{name}] logits_err={e_log:.2e} boxes_err={e_box:.2e} "
+          f"presence_err={e_pre:.2e} top5_mask_IoU={np.round(ious, 4)} "
+          f"-> {'PASS' if ok else 'FAIL'}")
+    golden[name] = dict(logits_err=e_log, boxes_err=e_box, ious=ious)
+    return ok
+
+
+def main():
+    model = build_model(CKPT, backbone_type="efficientvit", model_name="b1",
+                        enable_inst_interactivity=False, exported_prefixes=PREFIXES)
+    proc = Sam3Processor(model, confidence_threshold=0.3)
+    const = load_constants(os.path.join(ROOT, "models", "grounding_const.npz"))
+    sess = {k: (ort.InferenceSession(os.path.join(ROOT, "models", f"pcs_geo_k{k}.onnx")),
+                ort.InferenceSession(os.path.join(ROOT, "models", f"pcs_grounding_k{k}.onnx")))
+            for k in (1, 2, 3)}
+    golden = {}
+    save = {}
+    baselines = {}
+    for name, img_name, boxes_px, k in CASES:
+        img = Image.open(os.path.join(ROOT, "upstream/sam3/assets/images", img_name)).convert("RGB")
+        ref, fpn = run_baseline(model, proc, img, boxes_px)
+        W, H = img.size
+        boxes = np.array([[(x0 + x1) / 2 / W, (y0 + y1) / 2 / H,
+                           (x1 - x0) / W, (y1 - y0) / H] for x0, y0, x1, y1 in boxes_px],
+                         np.float32)
+        onnx_out = run_onnx(*sess[k], fpn, boxes, const, k)
+        if name.endswith("_masked"):
+            ref = baselines["groceries_k1"]  # padded slot must not change anything
+        elif k == 1:
+            baselines[name] = ref
+        check_case(name, ref, onnx_out, golden)
+        for i, f in enumerate(fpn):
+            save[f"{name}_fpn{i}"] = f
+        save[f"{name}_boxes_cxcywh"] = boxes
+        for key in ("pred_logits", "pred_boxes", "pred_masks", "presence_logit_dec"):
+            save[f"{name}_ref_{key}"] = ref[key].numpy()
+    np.savez(os.path.join(ROOT, "models", "golden_grounding.npz"), **save)
+    print("saved models/golden_grounding.npz")
+
+
+if __name__ == "__main__":
+    main()
