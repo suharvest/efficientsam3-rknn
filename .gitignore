@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+.venv/
+wheels/
+weights/
+models/*.rknn
+models/*.onnx
+upstream/
+*.parts/
+models/*.npz
+models/*.log
+models/rk_*.onnx
+models/*.json
+.tasks/
