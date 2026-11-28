@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """On-board probe of the exemplar head with reference inputs (copies, first-call values).
 
-usage: probe_head.py <models_dir> <platform> <backbone>   (prints; writes nothing)
+usage: probe_head.py <models_dir> <platform> <backbone> [variant]   (prints; writes nothing)
+variant "" = original 72x72 graphs / golden_grounding.npz; "_p2" = 36x36 graphs / golden_grounding_p2.npz
 For golden cases: geo accuracy/latency per dtype, grounding latency split and accuracy.
 """
 import os
@@ -16,9 +17,10 @@ from es3_rknn import rknn_run  # noqa: E402
 from grounding_numpy import load_constants, prepare_geo_inputs, scores_and_select  # noqa: E402
 
 d, platform, backbone = sys.argv[1:4]
-g = np.load(os.path.join(d, "golden_grounding.npz"))
+VAR = sys.argv[4] if len(sys.argv) > 4 else ""
+g = np.load(os.path.join(d, "golden_grounding" + VAR + ".npz"))
 const = load_constants(os.path.join(d, "grounding_const.npz"))
-geo_ref = {c: np.load(os.path.join(d, f"geo_ref_{c}.npy")) for c in ("groceries_k1", "truck_k1")}
+geo_ref = {c: np.load(os.path.join(d, f"geo_ref{VAR}_{c}.npy")) for c in ("groceries_k1", "truck_k1")}
 
 
 def load(name):
@@ -36,7 +38,7 @@ def rel(o, r):
 
 cases = ("groceries_k1", "truck_k1")
 for tag in ("fp16", "w4a16", "w8a8"):
-    name = f"pcs_geo_k1_{tag}_{platform}.rknn"
+    name = f"pcs_geo_k1_{VAR and VAR[1:] + '_'}{tag}_{platform}.rknn"
     if not os.path.exists(os.path.join(d, name)):
         continue
     rk = load(name)
@@ -52,7 +54,7 @@ for tag in ("fp16", "w4a16", "w8a8"):
         print(f"GEO {tag:5s} {c:13s} rel_err first={first:.4f} last={rel(o2, geo_ref[c]):.4f} "
               f"corr={np.corrcoef(o2.ravel(), geo_ref[c].ravel())[0, 1]:.4f} mean={np.mean(ts):.1f}ms min={np.min(ts):.1f}ms", flush=True)
 
-rk = load(f"pcs_grounding_k1_fp16_{platform}.rknn")
+rk = load(f"pcs_grounding_k1_{VAR and VAR[1:] + '_'}fp16_{platform}.rknn")
 
 
 def iou_box(a, b):
@@ -69,7 +71,7 @@ for c in cases:
     for src in ("golden geo", "board geo"):
         ge = geo_ref[c] if src == "golden geo" else None
         if ge is None:
-            ge = rknn_run(load(f"pcs_geo_k1_fp16_{platform}.rknn"), [geo_in[n] for n in GEO_INPUTS])[0]
+            ge = rknn_run(load(f"pcs_geo_k1_{VAR and VAR[1:] + '_'}fp16_{platform}.rknn"), [geo_in[n] for n in GEO_INPUTS])[0]
         x = [fpn[0], fpn[1], fpn[2], const["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :],
              const["language_features"], const["language_mask"], ge, geo_mask]
         out = rknn_run(rk, x)

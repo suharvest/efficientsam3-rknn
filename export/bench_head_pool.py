@@ -2,9 +2,12 @@
 """Does the grounding head survive a coarser token map? Host experiment.
 
 The grounding head consumes only the 72x72 FPN level (5184 tokens) through 6 layers of
-global attention, which costs ~5 s on RK3576. This pools that level (and its positional
-encoding) by `pool` before the head and upsamples the head's output back for the pixel
-decoder, then runs the same COCO exemplar benchmark as bench_exemplar.py.
+global attention. This pools that level (and its positional encoding) by `pool` before
+the head and upsamples the fused encoder memory back to 72x72 inside
+UniversalSegmentationHead._embed_pixels (after the per-token LN + cross-attn, which do
+NOT commute with bilinear upsampling; patching pixel_decoder.forward directly is too
+late because _embed_pixels already reshapes by the ORIGINAL 72x72 size). Then runs the
+same COCO exemplar benchmark as bench_exemplar.py.
 
 usage: bench_head_pool.py <pool 1|2|3> [--max-images N]
 """
@@ -35,33 +38,41 @@ spec.loader.exec_module(bench)
 model, proc = bench.model, bench.proc
 
 _orig_get = model._get_img_feats
-_orig_pix = model.segmentation_head.pixel_decoder
+_orig_embed = model.segmentation_head._embed_pixels
 P = args.pool
+
+
+def pool_seq(mem, h, w):
+    """(H*W, B, C) seq-first -> avg_pool2d -> ((H/P)*(W/P), B, C)."""
+    x = mem.permute(1, 2, 0).reshape(mem.shape[1], -1, h, w)
+    return F.avg_pool2d(x, P).flatten(2).permute(2, 0, 1)
 
 
 def pooled_get(backbone_out, img_ids):
     backbone_out, img_feats, img_pos, sizes = _orig_get(backbone_out, img_ids)
     if P > 1:
-        feats = [F.avg_pool2d(f, P) for f in img_feats]
-        pos = [F.avg_pool2d(p, P) for p in img_pos]
-        sizes = [(h // P, w // P) for h, w in sizes]
-        return backbone_out, feats, pos, sizes
+        f2, p2, s2 = [], [], []
+        for f, p, (h, w) in zip(img_feats, img_pos, sizes):
+            f2.append(pool_seq(f, h, w))
+            p2.append(pool_seq(p, h, w))
+            s2.append((h // P, w // P))
+        return backbone_out, f2, p2, s2
     return backbone_out, img_feats, img_pos, sizes
 
 
-class PixelDecoderUpsample(torch.nn.Module):
-    def __init__(self, inner):
-        super().__init__()
-        self.inner = inner
-
-    def forward(self, feats):
-        if P > 1:
-            feats = feats[:-1] + [F.interpolate(feats[-1], scale_factor=P, mode="bilinear", align_corners=False)]
-        return self.inner(feats)
+def upsampled_embed(backbone_feats, image_ids, encoder_hidden_states):
+    if P > 1:
+        hw = encoder_hidden_states.shape[0]
+        s = int(hw ** 0.5)
+        x = encoder_hidden_states.permute(1, 2, 0).reshape(
+            encoder_hidden_states.shape[1], -1, s, s)
+        x = F.interpolate(x, scale_factor=P, mode="bilinear", align_corners=False)
+        encoder_hidden_states = x.flatten(2).permute(2, 0, 1)
+    return _orig_embed(backbone_feats, image_ids, encoder_hidden_states)
 
 
 model._get_img_feats = pooled_get
-model.segmentation_head.pixel_decoder = PixelDecoderUpsample(_orig_pix)
+model.segmentation_head._embed_pixels = upsampled_embed
 print(f"head token map pooled by {P}: {72 // P}x{72 // P} = {(72 // P) ** 2} tokens")
 rows = bench.picked
 import json  # noqa: E402
@@ -80,6 +91,8 @@ for img, cat, insts in rows:
         st = proc.add_geometric_prompt([(bx + bw / 2) / W, (by + bh / 2) / H, bw / W, bh / H], True, st)
     pred = st["boxes"].numpy(); ps = st["scores"].numpy(); order = np.argsort(-ps)
     gt = insts[1:]; gtm = []
+    allg = [(g["bbox"][0], g["bbox"][1], g["bbox"][0] + g["bbox"][2],
+             g["bbox"][1] + g["bbox"][3]) for g in insts]
     for g in gt:
         m = mask_utils.decode(mask_utils.frPyObjects(g["segmentation"], H, W))
         m = (m[:, :, 0] if m.ndim == 3 else m) > 0
@@ -98,13 +111,19 @@ for img, cat, insts in rows:
             used.add(bj); hit += 1
             a = gtm[k]; b = st["masks"].numpy()[:, 0][bj]
             mious.append(float((a & b).sum() / max((a | b).sum(), 1)))
-    allg = [([i["bbox"][0], i["bbox"][1], i["bbox"][0] + i["bbox"][2], i["bbox"][1] + i["bbox"][3]]) for i in insts]
-    fp = sum(1 for j in range(len(pred)) if j not in used and max(bench.iou_box(pred[j], g) for g in allg) < 0.5)
-    res.append({"n_gt": len(gt), "hit": hit, "fp": fp, "miou": float(np.mean(mious)) if mious else None})
-s = {"pool": P, "tokens": (72 // P) ** 2, "cases": len(res), "gt": sum(r["n_gt"] for r in res),
-     "recall@0.5": round(sum(r["hit"] for r in res) / max(sum(r["n_gt"] for r in res), 1), 4),
-     "mean_mask_iou": round(float(np.mean([r["miou"] for r in res if r["miou"] is not None])), 4),
-     "false_positives": sum(r["fp"] for r in res)}
-print("SUMMARY", json.dumps(s))
-if args.out:
-    json.dump({"summary": s, "rows": res}, open(args.out, "w"), indent=1)
+    fp = sum(1 for j in range(len(pred)) if j not in used and
+             max(bench.iou_box(pred[j], g) for g in allg) < 0.5)
+    res.append(dict(file=img["file_name"], cat=cat, gt=len(gt), hit=hit,
+                    mask_iou=float(np.mean(mious)) if mious else None, fp=fp))
+    print(f"{img['file_name']} {cat}: {hit}/{len(gt)} maskIoU={np.mean(mious) if mious else float('nan'):.3f} fp={fp}")
+
+tot_gt = sum(r["gt"] for r in res)
+tot_hit = sum(r["hit"] for r in res)
+tot_fp = sum(r["fp"] for r in res)
+mi = [r["mask_iou"] for r in res if r["mask_iou"] is not None]
+miou = float(np.mean(mi))
+print(f"SUMMARY pool={P}: recall={tot_hit}/{tot_gt}={tot_hit/max(tot_gt,1)*100:.2f}% "
+      f"maskIoU={miou:.3f} false_positives={tot_fp} on {len(res)} images")
+with open(args.out or os.path.join(ROOT, "results", f"bench_headpool{args.pool}.json"), "w") as f:
+    json.dump(dict(pool=P, recall=tot_hit / max(tot_gt, 1), mask_iou=miou,
+                   false_positives=tot_fp, rows=res), f, indent=1)

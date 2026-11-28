@@ -17,10 +17,27 @@ Mask logits are NOT materialized: the graph returns per-query mask embeddings
 `einsum("bqc,bchw->bqhw")` (maskformer_segmentation.py MaskPredictor) is done in
 numpy, which is bit-exact reordering of the same float ops.
 """
+import math
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from sam3.model.model_misc import inverse_sigmoid
+
+
+def pool_seq(mem, pool):
+    """(H*W, B, C) seq-first square token map -> avg_pool2d -> ((H/p)^2, B, C).
+
+    pool=1 returns the input unchanged (bit-identical passthrough).
+    """
+    if pool == 1:
+        return mem
+    hw = mem.shape[0]
+    s = math.isqrt(hw)
+    x = mem.permute(1, 2, 0).reshape(mem.shape[1], -1, s, s)
+    x = F.avg_pool2d(x, pool)
+    return x.flatten(2).permute(2, 0, 1)
 
 
 class GeoEncoderWrapper(nn.Module):
@@ -31,9 +48,10 @@ class GeoEncoderWrapper(nn.Module):
     mem/mem_pos: (5184,1,256) raw fpn2 / vision_pos_enc[-1], seq-first.
     """
 
-    def __init__(self, sam3_model):
+    def __init__(self, sam3_model, pool=1):
         super().__init__()
         self.geo = sam3_model.geometry_encoder
+        self.pool = pool
 
     def forward(self, roi, boxes, labels, box_mask, mem, mem_pos):
         g = self.geo
@@ -53,6 +71,8 @@ class GeoEncoderWrapper(nn.Module):
         mask = torch.cat([box_mask > 0.5,
                           torch.zeros(1, 1, dtype=torch.bool)], dim=1)  # (1,K+1)
         embeds = g.norm(g.final_proj(embeds))
+        mem = pool_seq(mem, self.pool)
+        mem_pos = pool_seq(mem_pos, self.pool)
         for lay in g.encode:
             embeds = lay(tgt=embeds, memory=mem, tgt_key_padding_mask=mask, pos=mem_pos)
         return g.encode_norm(embeds)
@@ -71,25 +91,33 @@ class GroundingWrapper(nn.Module):
       mask_embeds (200,256), pixel_embeds (1,256,288,288)
     """
 
-    def __init__(self, sam3_model):
+    def __init__(self, sam3_model, pool=1):
         super().__init__()
         self.enc = sam3_model.transformer.encoder
         self.dec = sam3_model.transformer.decoder
         self.seg = sam3_model.segmentation_head
         self.score = sam3_model.dot_prod_scoring
+        self.pool = pool
         assert not sam3_model.supervise_joint_box_scores
         assert self.seg.presence_head is None and not self.seg.aux_masks
 
     def forward(self, fpn0, fpn1, fpn2, img_pos, txt_feats, txt_mask,
                 geo_embeds, geo_mask):
-        img_feats = [fpn2.flatten(2).permute(2, 0, 1)]  # (5184,1,256)
+        side = 72 // self.pool
+        if self.pool == 1:
+            src = fpn2.flatten(2).permute(2, 0, 1)  # (5184,1,256)
+            src_pos = img_pos
+        else:
+            src = F.avg_pool2d(fpn2, self.pool).flatten(2).permute(2, 0, 1)
+            src_pos = pool_seq(img_pos, self.pool)
+        img_feats = [src]
         prompt = torch.cat([txt_feats, geo_embeds], dim=0)
         prompt_mask = torch.cat([txt_mask > 0.5, geo_mask > 0.5], dim=1)  # (1,32+K+1) bool
         memory = self.enc(src=img_feats, src_key_padding_mask=None,
-                          src_pos=[img_pos], prompt=prompt,
+                          src_pos=[src_pos], prompt=prompt,
                           prompt_pos=torch.zeros_like(prompt),
                           prompt_key_padding_mask=prompt_mask,
-                          feat_sizes=[(72, 72)], encoder_extra_kwargs=None)
+                          feat_sizes=[(side, side)], encoder_extra_kwargs=None)
         tgt = self.dec.query_embed.weight.unsqueeze(1).repeat(1, 1, 1)
         hs, ref_boxes, pres_out, _ = self.dec(
             tgt=tgt, memory=memory["memory"],
@@ -110,7 +138,10 @@ class GroundingWrapper(nn.Module):
         t2 = self.seg.cross_attend_prompt(query=t2, key=prompt, value=prompt,
                                           key_padding_mask=prompt_mask)[0]
         ehs = t2 + ehs
-        enc_vis = ehs.permute(1, 2, 0).reshape(1, 256, 72, 72)
+        enc_vis = ehs.permute(1, 2, 0).reshape(1, 256, side, side)
+        if self.pool > 1:
+            enc_vis = F.interpolate(enc_vis, scale_factor=self.pool,
+                                    mode="bilinear", align_corners=False)
         pixel = self.seg.pixel_decoder([fpn0, fpn1, enc_vis])
         inst = self.seg.instance_seg_head(pixel)                     # (1,256,288,288)
         mask_embeds = self.seg.mask_predictor.mask_embed(hs[-1])[0]  # (200,256)

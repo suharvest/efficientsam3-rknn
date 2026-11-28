@@ -9,6 +9,7 @@ Split (see .tasks/export_grounding.md):
          pred_boxes, presence, mask_embeds (200,256), pixel_embeds (1,256,288,288)
 Mask logits = mask_embeds . pixel_embeds in numpy (equivalent to pred_masks).
 """
+import argparse
 import os
 import sys
 import time
@@ -37,6 +38,12 @@ CKPT = os.path.join(ROOT, "weights", "efficient_sam3_efficientvit_m_geo_ft.pt")
 KS = (1, 2, 3)
 # Every module the exported graphs execute (used to fail-closed on missing weights).
 PREFIXES = ("transformer.", "geometry_encoder.", "dot_prod_scoring.", "segmentation_head.")
+ap = argparse.ArgumentParser()
+ap.add_argument("--pool", type=int, default=1,
+                help="avg-pool factor for the 72x72 token map (2 -> 36x36)")
+ARGS = ap.parse_args()
+POOL = ARGS.pool
+SUFFIX = f"_p{POOL}" if POOL != 1 else ""
 
 
 def collect_constants(model):
@@ -109,10 +116,22 @@ def main():
     t0 = time.time()
     model = build_model(CKPT, backbone_type="efficientvit", model_name="b1",
                         enable_inst_interactivity=False, exported_prefixes=PREFIXES)
-    geo_w = GeoEncoderWrapper(model).eval()
-    gr_w = GroundingWrapper(model).eval()
+    geo_w = GeoEncoderWrapper(model, pool=POOL).eval()
+    gr_w = GroundingWrapper(model, pool=POOL).eval()
+    if POOL != 1:
+        # decoder boxRPB coord cache is pre-sized for 72x72; the static
+        # compilable_stored_size == (H, W) check must hit for torch.export.
+        dec = model.transformer.decoder
+        side = 72 // POOL
+        dec.compilable_cord_cache = dec._get_coords(side, side, device="cpu")
+        dec.compilable_stored_size = (side, side)
+        dec.coord_cache = {}
     const, fpn, proc, state = collect_constants(model)
-    sanity_check(model, geo_w, gr_w, const, fpn, proc, state)
+    if POOL == 1:
+        sanity_check(model, geo_w, gr_w, const, fpn, proc, state)
+    else:
+        print(f"[sanity] skipped (pool={POOL}: reference is the patched upstream "
+              "forward, checked by verify_grounding.py)")
 
     for k in KS:
         t = time.time()
@@ -123,11 +142,11 @@ def main():
         mem = torch.zeros(5184, 1, 256)
         export_dynamo_opset17(
             geo_w, (roi, boxes, labels, box_mask, mem, mem.clone()),
-            os.path.join(MODELS, f"pcs_geo_k{k}.onnx"),
+            os.path.join(MODELS, f"pcs_geo_k{k}{SUFFIX}.onnx"),
             input_names=["roi", "boxes", "labels", "box_mask", "mem", "mem_pos"],
             output_names=["geo_embeds"])
-        fold(os.path.join(MODELS, f"pcs_geo_k{k}.onnx"),
-             os.path.join(MODELS, f"pcs_geo_k{k}.onnx"), scale_attn=False)
+        fold(os.path.join(MODELS, f"pcs_geo_k{k}{SUFFIX}.onnx"),
+             os.path.join(MODELS, f"pcs_geo_k{k}{SUFFIX}.onnx"), scale_attn=False)
         print(f"geo k={k} export {time.time()-t:.1f}s")
 
         t = time.time()
@@ -139,13 +158,13 @@ def main():
         geo_mask = torch.zeros(1, k + 1)
         export_dynamo_opset17(
             gr_w, (*fpns, img_pos, txt_feats, txt_mask, geo_embeds, geo_mask),
-            os.path.join(MODELS, f"pcs_grounding_k{k}.onnx"),
+            os.path.join(MODELS, f"pcs_grounding_k{k}{SUFFIX}.onnx"),
             input_names=["fpn0", "fpn1", "fpn2", "img_pos", "txt_feats", "txt_mask",
                          "geo_embeds", "geo_mask"],
             output_names=["pred_logits", "pred_boxes", "presence",
                           "mask_embeds", "pixel_embeds"])
-        fold(os.path.join(MODELS, f"pcs_grounding_k{k}.onnx"),
-             os.path.join(MODELS, f"pcs_grounding_k{k}.onnx"), scale_attn=False)
+        fold(os.path.join(MODELS, f"pcs_grounding_k{k}{SUFFIX}.onnx"),
+             os.path.join(MODELS, f"pcs_grounding_k{k}{SUFFIX}.onnx"), scale_attn=False)
         print(f"grounding k={k} export {time.time()-t:.1f}s")
     print(f"total {time.time()-t0:.1f}s")
 
