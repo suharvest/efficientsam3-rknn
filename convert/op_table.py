@@ -41,6 +41,10 @@ rows = re.findall(r"^(?:[A-Z] RKNN: \[[\d:.]+\] )?\s*(?P<idx>\d+)\s+(?P<op>\w+)\
 rows = [dict(zip(("idx", "op", "dt", "tg", "tin", "tout"), r)) for r in rows]
 c = collections.Counter((r["tg"], r["op"], r["dt"]) for r in rows)
 print(f"{src} on {platform}: {len(rows)} ops; by target: {dict(collections.Counter(r['tg'] for r in rows))}")
+for key in ("context", "Context", "subgraph", "SubGraph", "total size", "weight size", "internal memory", "Internal", "SRAM", "DDR", "memory size", "MEM"):
+    hits = [l.strip()[:160] for l in text.splitlines() if key in l]
+    if hits:
+        print(f"--- {key}: {len(hits)} lines"); print("\n".join(hits[:6]))
 for (tg, op, dt), n in sorted(c.items(), key=lambda x: (x[0][0] != "CPU", -x[1])):
     print(f"  {tg:4s} {op:22s} {dt:10s} x{n}")
 print("--- ops on CPU:")
