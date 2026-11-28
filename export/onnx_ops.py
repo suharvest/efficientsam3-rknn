@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Print op histograms, parameter counts, file sizes and I/O signatures of the
-exported ONNX models; write the report to models/onnx_ops.txt."""
+exported ONNX models; write the report to models/onnx_ops.txt (files: argv, default the SAM1 encoder)."""
 import collections
 import os
 
@@ -8,7 +8,9 @@ import onnx
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODELS = os.path.join(ROOT, "models")
-FILES = ["es3_rvm_encoder_1008.onnx", "es3_rvm_decoder_m3.onnx"]
+import sys
+
+FILES = [os.path.basename(f) for f in sys.argv[1:]] or ["es3_rvm_encoder_1008.onnx"]
 
 
 def shape_str(vi):

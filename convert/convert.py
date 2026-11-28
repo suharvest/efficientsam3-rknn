@@ -82,8 +82,14 @@ def main():
     ap.add_argument("--platform", default="rk3588", choices=["rk3588", "rk3576"])
     ap.add_argument("--graphs", nargs="+", default=["encoder", "decoder"], choices=list(GRAPHS))
     ap.add_argument("--quantize", nargs="*", default=[], help="graphs to quantize to int8")
+    ap.add_argument("--onnx", help="convert one arbitrary ONNX under models/ (overrides --graphs)")
+    ap.add_argument("--name", help="output base name for --onnx (default: file stem)")
     args = ap.parse_args()
     tag = "int8" if args.quantize else "fp16"
+    if args.onnx:
+        name = args.name or os.path.splitext(os.path.basename(args.onnx))[0]
+        convert(args.onnx, args.platform, False, os.path.basename(args.onnx), name)
+        return 0
     for kind in args.graphs:
         variants = [("", GRAPHS[kind])] if kind == "encoder" else \
             [(f"_n{n}", GRAPHS[kind].format(n=n)) for n in DECODER_NS]

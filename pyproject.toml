@@ -6,6 +6,7 @@ dependencies = [
     "einops>=0.8.2",
     "matplotlib>=3.11.2",
     "numpy==1.26.4",
+    "omegaconf>=2.4.0",
     "onnx==1.16.1",
     "onnxruntime>=1.26.0",
     "onnxscript>=0.5.7",

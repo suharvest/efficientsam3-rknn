@@ -172,8 +172,9 @@ EXPORTED_PATH_PREFIXES = (
 )
 
 
-def build_model(checkpoint_path):
-    """build_efficientsam3_image_model for RV-M + fail-closed weight coverage check."""
+def build_model(checkpoint_path, backbone_type="repvit", model_name="m1.1",
+                enable_inst_interactivity=True, exported_prefixes=EXPORTED_PATH_PREFIXES):
+    """build_efficientsam3_image_model for a student backbone + fail-closed weight coverage check."""
     import contextlib
     import io
 
@@ -193,15 +194,15 @@ def build_model(checkpoint_path):
         nn.Module.load_state_dict = spy
         try:
             model = build_efficientsam3_image_model(
-                enable_inst_interactivity=True, checkpoint_path=checkpoint_path,
-                backbone_type="repvit", model_name="m1.1", device="cpu",
+                enable_inst_interactivity=enable_inst_interactivity, checkpoint_path=checkpoint_path,
+                backbone_type=backbone_type, model_name=model_name, device="cpu",
             )
         finally:
             nn.Module.load_state_dict = orig
     model.eval()
-    uncovered = sorted(k for k in missing if k.startswith(EXPORTED_PATH_PREFIXES))
-    print(f"checkpoint {os.path.basename(checkpoint_path)}: missing keys total={len(missing)}, "
-          f"in exported path={len(uncovered)}")
+    uncovered = sorted(k for k in missing if k.startswith(tuple(exported_prefixes)))
+    print(f"checkpoint {os.path.basename(checkpoint_path)} [{backbone_type} {model_name}]: "
+          f"missing keys total={len(missing)}, in exported path={len(uncovered)}")
     if uncovered:
         raise SystemExit(f"REFUSING TO EXPORT: {len(uncovered)} exported-path weights are random, "
                          f"e.g. {uncovered[:4]}")

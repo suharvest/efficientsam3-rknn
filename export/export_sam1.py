@@ -6,6 +6,8 @@ converter fails on this model (Resize-18 has no adapter to 17). So we:
   1. run the dynamo exporter core (torch 2.9) at its native opset 18,
   2. run ONNX optimization (constant folding),
   3. drop the dead torch_lib helper functions (Rank/IsScalar; never called),
+  3b. inline the torch_lib functions the graph calls (TinyViT / EfficientViT),
+  3c. lower SplitToSequence/SequenceAt (torch split_with_sizes) to Slice,
   4. manually downgrade 18->17: Resize (drop antialias=0 / keep_aspect_ratio_policy)
      and Reduce* (fold constant axes input into the `axes` attribute),
   5. set opset 17 and run onnx.checker.
@@ -36,6 +38,106 @@ os.makedirs(MODELS, exist_ok=True)
 CKPT = os.environ.get("ES3_CKPT", os.path.join(ROOT, "weights", "efficient_sam3_repvit_m_geo_ft.pt"))
 
 
+def inline_local_functions(proto, _counter=[0]):
+    """Inline calls to local functions (domain pkg.onnxscript.torch_lib) in place.
+
+    onnx 1.16 / onnxscript 0.5 in this environment ship no public inliner.
+    Attribute parameters of the function are bound to the call site's
+    attributes. Returns the number of call sites expanded.
+    """
+    funcs = {(f.domain, f.name): f for f in proto.functions}
+
+    def expand(graph):
+        n_done = 0
+        out_nodes = []
+        for node in graph.node:
+            key = (node.domain, node.op_type)
+            if key not in funcs or key[1] in ("aten_split_with_sizes", "aten_getitem"):
+                out_nodes.append(node)
+                continue
+            f = funcs[key]
+            call_attrs = {a.name: a for a in node.attribute}
+            _counter[0] += 1
+            pfx = f"_inl{_counter[0]}_"
+            ren = {p: node.input[i] for i, p in enumerate(f.input)}
+            ren.update({p: node.output[i] for i, p in enumerate(f.output)})
+            for b in f.node:
+                nb = onnx.NodeProto()
+                nb.CopyFrom(b)
+                nb.name = pfx + (b.name or b.op_type)
+                for i, a in enumerate(nb.attribute):
+                    ref = a.ref_attr_name
+                    if ref:  # function attribute parameter -> call-site attribute
+                        if ref not in call_attrs:
+                            raise SystemExit(f"{node.op_type}: missing attribute {ref}")
+                        val = onnx.AttributeProto()
+                        val.CopyFrom(call_attrs[ref])
+                        nb.attribute[i].CopyFrom(val)
+                        nb.attribute[i].name = ref
+                for i, name in enumerate(nb.input):
+                    nb.input[i] = ren.get(name, pfx + name)
+                for i, name in enumerate(nb.output):
+                    nb.output[i] = ren.get(name, pfx + name)
+                out_nodes.append(nb)
+            n_done += 1
+        del graph.node[:]
+        graph.node.extend(out_nodes)
+        return n_done
+
+    total = expand(proto.graph)
+    del proto.functions[:]
+    return total
+
+
+TORCHLIB = "pkg.onnxscript.torch_lib"
+
+
+def lower_split_getitem(proto):
+    """Rewrite torch.chunk-style `aten_split_with_sizes` + `aten_getitem(seq, i)` calls
+    (exported as SplitToSequence + SequenceAt, which no NPU toolchain supports)
+    into one Slice per used chunk. Only the chunks that are actually read are produced.
+    """
+    const = {}
+    for n in proto.graph.node:
+        if n.op_type == "Constant":
+            for a in n.attribute:
+                if a.name in ("value", "value_ints", "value_int"):
+                    const[n.output[0]] = numpy_helper.to_array(
+                        a.t if a.name == "value" else onnx.helper.make_tensor(
+                            "t", onnx.TensorProto.INT64, [len(a.ints)] if a.name == "value_ints" else [],
+                            a.ints if a.name == "value_ints" else [a.i]))
+    seqs, takes, drop = {}, {}, set()
+    for n in proto.graph.node:
+        if n.domain == TORCHLIB and n.op_type == "aten_split_with_sizes":
+            dim = next((a.i for a in n.attribute if a.name == "dim"), 0)
+            seqs[n.output[0]] = (n.input[0], [int(v) for v in np.atleast_1d(const[n.input[1]])], dim)
+            drop.add(id(n))
+        elif n.domain == TORCHLIB and n.op_type == "aten_getitem" and n.input[0] in seqs:
+            takes.setdefault(n.input[0], []).append((int(np.asarray(const[n.input[1]]).reshape(-1)[0]), n.output[0]))
+            drop.add(id(n))
+    if not seqs:
+        return 0
+    nodes = []
+    for n in proto.graph.node:
+        if n.output and n.output[0] in seqs:
+            x, sizes, dim = seqs[n.output[0]]
+            offs = np.concatenate([[0], np.cumsum(sizes)])
+            for idx, out in takes.get(n.output[0], []):
+                st, en = int(offs[idx]), int(offs[idx + 1])
+                ins = []
+                for suffix, val in (("s", st), ("e", en), ("a", dim)):
+                    nm = f"{out}_{suffix}"
+                    proto.graph.initializer.append(onnx.helper.make_tensor(
+                        nm, onnx.TensorProto.INT64, [1], [val]))
+                    ins.append(nm)
+                nodes.append(onnx.helper.make_node("Slice", [x] + ins, [out], name=f"{out}_slice"))
+        elif id(n) not in drop:
+            nodes.append(n)
+    del proto.graph.node[:]
+    proto.graph.node.extend(nodes)
+    return len(seqs)
+
+
 def export_dynamo_opset17(module, args, path, input_names, output_names,
                           dynamic_shapes=None):
     """Export with the dynamo exporter, then downgrade to opset 17 (see header)."""
@@ -52,24 +154,18 @@ def export_dynamo_opset17(module, args, path, input_names, output_names,
     # NOTE: prog.optimize() is intentionally NOT used: its pattern rewrite rules
     # change numerics on this model (measured max abs err ~2.9 on image_embed).
     model_ir = prog.model
-    # dead torch_lib helper functions (Rank/IsScalar) are never called by the graph
-    def called_domains(graph):
-        doms = {n.domain for n in graph if n.domain}
-        for n in graph:
-            for a in n.attributes.values():
-                if a.type.name == "GRAPH":
-                    doms |= called_domains(a.value)
-        return doms
-    assert not (called_domains(model_ir.graph) - {"", "ai.onnx"}), \
-        "graph calls non-standard functions; cannot drop them"
-    for key in list(model_ir.functions.keys()):
-        del model_ir.functions[key]
+    # The exporter emits torch_lib functions. Inline whatever the graph calls
+    # (TinyViT/EfficientViT use aten_split_with_sizes / aten_getitem) into standard
+    # ONNX ops; unused helpers disappear with the function table.
     prog.model = model_ir
     prog.save(path)
 
     # NOTE: prog.save may write external data (.onnx + .data sidecar); reload
     # WITH external data, otherwise initializers would be silently dropped.
     proto = onnx.load(path, load_external_data=True)
+    if len(proto.functions):
+        n_calls = inline_local_functions(proto)
+        print(f"  inlined {n_calls} torch_lib function calls")
     inits = {i.name: numpy_helper.to_array(i) for i in proto.graph.initializer}
     prod = {}
     for n in proto.graph.node:
@@ -95,6 +191,8 @@ def export_dynamo_opset17(module, args, path, input_names, output_names,
                     return np.array(a.ints, dtype=np.int64)
                 if a.name == "value_int":
                     return np.array(a.i, dtype=np.int64)
+                if a.name == "value_float":
+                    return np.array([a.f], dtype=np.float32)
             return None
         if any(v is None for v in vals):
             return None
@@ -112,6 +210,8 @@ def export_dynamo_opset17(module, args, path, input_names, output_names,
             axis = next((a.i for a in n.attribute if a.name == "axis"), 0)
             return np.concatenate(vals, axis=axis)
         return None
+
+    lower_split_getitem(proto)
 
     for n in proto.graph.node:
         if n.op_type == "Resize":  # 18 -> 13: drop attrs that are new in 18
