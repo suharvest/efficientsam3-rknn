@@ -282,6 +282,61 @@ def lower_sign(m, eps=1e-6):
     return c
 
 
+def deimage_attention(m):
+    """Reshape the attention score/softmax/PV chain from image-like (1,H,Q,K) to 3-D (H,Q,K).
+
+    The toolkit lays 4-D tensors out as NCHW images; an additive bias of shape
+    (1,8,201,1296) added to the QK^T result was not applied correctly on the board
+    (measured: row sums of the scores off by 100% while the max matched). With 3-D
+    (8,201,1296) tensors no image layout is involved. Applies to Softmax nodes with a
+    single MatMul consumer. Returns the number of blocks rewritten."""
+    g = m.graph
+    inferred = shape_inference.infer_shapes(m)
+    shp = {v.name: tuple(d.dim_value for d in v.type.tensor_type.shape.dim)
+           for v in list(inferred.graph.value_info) + list(g.input) + list(g.output)}
+    users = {}
+    for n in g.node:
+        for i in n.input:
+            users.setdefault(i, []).append(n)
+    blocks = {}  # id(softmax node) / id(matmul node) -> plan
+    for n in g.node:
+        if n.op_type != "Softmax":
+            continue
+        S = n.input[0]; p = n.output[0]; us = users.get(p, [])
+        if S not in shp or len(shp[S]) != 4 or shp[S][0] not in (0, 1) or min(shp[S][1:]) <= 0:  # 0 = unknown
+            continue
+        if len(us) != 1 or us[0].op_type != "MatMul" or us[0].input[0] != p:
+            continue
+        mm = us[0]; V = mm.input[1]; O = mm.output[0]
+        if (V not in shp or len(shp[V]) != 4 or shp[V][0] != 1 or min(shp[V][1:]) <= 0
+                or shp[V][1] != shp[S][1] or O not in shp):
+            continue
+        k = n.name or n.output[0]
+        plan = dict(S=S, V=V, O=O, s3=shp[S][1:], v3=shp[V][1:],
+                    o4=(1, shp[S][1], shp[S][2], shp[V][3]),
+                    S3=k + "_s3", P3=k + "_p3", V3=k + "_v3", O3=k + "_o3",
+                    shS=k + "_shS", shV=k + "_shV", shO=k + "_shO")
+        g.initializer.append(numpy_helper.from_array(np.array(plan["s3"], np.int64), plan["shS"]))
+        g.initializer.append(numpy_helper.from_array(np.array(plan["v3"], np.int64), plan["shV"]))
+        g.initializer.append(numpy_helper.from_array(np.array(plan["o4"], np.int64), plan["shO"]))
+        blocks[id(n)] = plan; blocks[id(mm)] = plan
+    nodes = []
+    for n in g.node:
+        pl = blocks.get(id(n))
+        if pl is not None and n.op_type == "Softmax":
+            nodes.append(helper.make_node("Reshape", [pl["S"], pl["shS"]], [pl["S3"]], name=n.name + "_rs"))
+            nodes.append(helper.make_node("Softmax", [pl["S3"]], [pl["P3"]], axis=-1, name=n.name))
+        elif pl is not None and n.op_type == "MatMul":
+            nodes.append(helper.make_node("Reshape", [pl["V"], pl["shV"]], [pl["V3"]], name=n.name + "_rv"))
+            nodes.append(helper.make_node("MatMul", [pl["P3"], pl["V3"]], [pl["O3"]], name=n.name))
+            nodes.append(helper.make_node("Reshape", [pl["O3"], pl["shO"]], [pl["O"]], name=n.name + "_ro"))
+        else:
+            nodes.append(n)
+    del g.node[:]
+    g.node.extend(nodes)
+    return len(blocks) // 2
+
+
 def lift_softmax_probabilities(m, s=64.0):
     """Softmax -> MatMul(P, V): scale P by `s` before the MatMul and undo it after.
 
@@ -320,6 +375,87 @@ def lift_softmax_probabilities(m, s=64.0):
     return c
 
 
+def defer_softmax_norm(m):
+    """Softmax(S) -> [lift] -> MatMul(P, V)  ==>  E=exp(S-max S); U=E@V; out=U/sum(E).
+
+    Materialising P in fp16 truncates the many small probabilities of a 1296-way
+    softmax (measured 10.8% rel. error on the board with an exact input). E stays
+    in [0,1] with the same small values, but they are never the final output: the
+    normalisation moves after the MatMul. Exact in real arithmetic.
+    Returns the number of blocks rewritten."""
+    g = m.graph
+    users = {}
+    for n in g.node:
+        for i in n.input:
+            users.setdefault(i, []).append(n)
+    nodes, c, drop = [], 0, set()
+    for n in g.node:
+        if n.op_type != "Softmax":
+            if id(n) not in drop:
+                nodes.append(n)
+            continue
+        p = n.output[0]
+        us = users.get(p, [])
+        if len(us) == 1 and us[0].op_type == "Mul" and us[0].output[0].endswith("_lifted"):
+            lift = us[0]; p = lift.output[0]; us = users.get(p, [])
+        else:
+            lift = None
+        if len(us) != 1 or us[0].op_type != "MatMul" or us[0].input[0] != p:
+            nodes.append(n)
+            continue
+        if lift is not None:
+            drop.add(id(lift))
+        mm = us[0]; S = n.input[0]; axis = next((a.i for a in n.attribute if a.name == "axis"), -1)
+        drop.add(id(mm))  # replaced by the E@V MatMul
+        for u in users.get(mm.output[0], []):
+            if u.op_type == "Mul" and u.output[0].endswith("_invscale"):
+                drop.add(id(u)); mm.output[0] = u.output[0]
+        rk_ = axis  # ONNX ReduceMax/ReduceSum accept negative axes like Softmax
+        tag = mm.output[0]
+        init = lambda nm, arr: g.initializer.append(numpy_helper.from_array(np.asarray(arr), nm))  # noqa: E731
+        nm = lambda x: f"{tag}_{x}"  # noqa: E731
+        init(nm("ax"), np.array([rk_], np.int64))
+        nodes += [helper.make_node("ReduceMax", [S], [nm("m")], axes=[rk_], keepdims=1, name=nm("max")),  # opset 17: axes attr
+                  helper.make_node("Sub", [S, nm("m")], [nm("d")], name=nm("sub")),
+                  helper.make_node("Exp", [nm("d")], [nm("e")], name=nm("exp")),
+                  helper.make_node("MatMul", [nm("e"), mm.input[1]], [nm("u")], name=tag + "_unnorm"),
+                  helper.make_node("ReduceSum", [nm("e"), nm("ax")], [nm("l")], keepdims=1, name=nm("sum")),
+                  helper.make_node("Div", [nm("u"), nm("l")], [tag], name=tag + "_norm")]
+        c += 1
+    del g.node[:]
+    g.node.extend(nodes)
+    return c
+
+
+def fold_constant_subgraphs(m):
+    """Replace nodes whose inputs are all constants (transitively) by initializers, evaluated with ORT."""
+    import onnxruntime as ort
+    g = m.graph
+    const = {t.name for t in g.initializer}  # graph inputs are NOT constants
+    cnodes = []
+    for n in g.node:  # original order is topological
+        if all((i in const) for i in n.input if i):
+            cnodes.append(n)
+            const.update(o for o in n.output if o)
+    if not cnodes:
+        return 0, 0
+    names = [o for n in cnodes for o in n.output if o]
+    sub = helper.make_graph(cnodes, "consts", [], [helper.make_empty_tensor_value_info(o) for o in names])
+    sub.initializer.extend(t for t in g.initializer)
+    sm = helper.make_model(sub, opset_imports=list(m.opset_import)); sm.ir_version = m.ir_version
+    onnx.save(sm, "/tmp/_consts.onnx")
+    vals = zip(names, ort.InferenceSession("/tmp/_consts.onnx", providers=["CPUExecutionProvider"]).run(None, {}))
+    drop = {id(n) for n in cnodes}
+    nodes = [n for n in g.node if id(n) not in drop]
+    del g.node[:]
+    g.node.extend(nodes)
+    used = {i for n in g.node for i in n.input} | {o.name for o in g.output}
+    for name, v in vals:
+        if name in used:
+            g.initializer.append(numpy_helper.from_array(np.asarray(v), name))
+    return len(cnodes), 0
+
+
 def fold(src, dst, scale_attn=True):
     m = onnx.load(src)
     n_id, n_cast = drop_castlike(m)
@@ -356,6 +492,10 @@ def fold(src, dst, scale_attn=True):
     n_slice = clamp_open_slices(m)  # after folding: Slice bounds must be initializers
     n_clip = minmax_to_clip(m)
     n_sign = lower_sign(m)
+    n_const, _ = fold_constant_subgraphs(m)
+    # defer_softmax_norm (E=exp(S-max); U=E@V; U/sum(E)) was tried and is worse on RK3576:
+    # 2.4x slower and less accurate (Exp/Reduce ops run in fp16). Keep the lift.
+    n_deim = deimage_attention(m)
     n_lift = lift_softmax_probabilities(m)
     m.ir_version = 8
     onnx.checker.check_model(m)
@@ -363,7 +503,7 @@ def fold(src, dst, scale_attn=True):
     print(f"{dst}: folded {len(added)} Constant nodes -> initializers, removed {n_id} CastLike "
           f"(identity) / replaced {n_cast} with Cast, clamped {n_slice} open Slice ends, "
           f"scaled {n_attn // 2} linear-attention MatMuls (x2^-4), split-K on {n_split}, "
-          f"rewrote {n_clip} Min/Max/Clip bounds, lowered {n_sign} Sign, lifted {n_lift} softmax->MatMul, "
+          f"rewrote {n_clip} Min/Max/Clip bounds, lowered {n_sign} Sign, const-folded {n_const} nodes, de-imaged {n_deim} attention blocks, lifted {n_lift} softmax->MatMul, "
           f"{len(keep)} nodes left")
 
 

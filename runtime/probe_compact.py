@@ -17,7 +17,8 @@ from grounding_numpy import load_constants, prepare_geo_inputs, scores_and_selec
 
 d, platform = sys.argv[1:3]
 HW = {"groceries_k1": (534, 800), "truck_k1": (1200, 1800), "testimg_kid_k1": (720, 1280), "testimg_kid2_k1": (720, 1280)}
-g = np.load(os.path.join(d, "golden_grounding_p2c.npz"))
+g = np.load(os.path.join(d, "p2c_refs_small.npz"))
+_inputs = {c: np.load(os.path.join(d, f"p2c_inputs_{c}.npz")) for c in HW if os.path.exists(os.path.join(d, f"p2c_inputs_{c}.npz"))}
 const = load_constants(os.path.join(d, "grounding_const.npz"))
 
 
@@ -50,8 +51,10 @@ def to_xyxy(b, W, H):
 
 ok_all = True
 for case in HW:
+    if case not in _inputs:
+        continue
     H, W = HW[case]
-    fpn = [g[f"{case}_fpn{i}"] for i in range(3)]
+    fpn = [_inputs[case][f"fpn{i}"] for i in range(3)]
     gi = prepare_geo_inputs(g[f"{case}_boxes_cxcywh"], np.ones(1, np.int64), fpn[2], const, 1)
     # the toolkit drops the (now unused) box_mask input of the compact geo graph
     geo_in = [n for n in GEO_INPUTS if n != "box_mask"]
