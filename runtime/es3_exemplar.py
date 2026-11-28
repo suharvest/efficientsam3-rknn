@@ -82,7 +82,9 @@ class ExemplarSegmenter:
             pooled_ln = layer_norm_channels(_avg_pool_np(self.fpn[2], self.pool),
                                             self.const["geo_ln_weight"], self.const["geo_ln_bias"])
             gi["roi"] = roi_crop(pooled_ln, gi["boxes"], out_size=7).astype(np.float32)
-        geo_embeds = rknn_run(self.geo, [gi[n] for n in GEO_INPUTS])[0]
+        # the toolkit drops the unused box_mask input of the compact (K=1, maskless) geo graph
+        geo_names = [n for n in GEO_INPUTS if not (self.compact and self.k == 1 and n == "box_mask")]
+        geo_embeds = rknn_run(self.geo, [gi[n] for n in geo_names])[0]
         c = self.const
         inputs = [self.fpn[0], self.fpn[1], self.fpn[2],
                   c["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :]]
