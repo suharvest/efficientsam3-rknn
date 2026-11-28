@@ -14,19 +14,33 @@ from PIL import Image
 from rknnlite.api import RKNNLite
 
 from es3_rknn import logits_to_masks, preprocess, rknn_run
-from grounding_numpy import load_constants, masks_from_embeds, prepare_geo_inputs, scores_and_select
+from grounding_numpy import (layer_norm_channels, load_constants, masks_from_embeds,
+                             prepare_geo_inputs, roi_crop, scores_and_select)
 
 GEO_INPUTS = ["roi", "boxes", "labels", "box_mask", "mem", "mem_pos"]
 
 
+def _avg_pool_np(x, pool):
+    """(1,C,H,W) non-overlapping average pool."""
+    n, c, h, w = x.shape
+    return x.reshape(n, c, h // pool, pool, w // pool, pool).mean(axis=(3, 5)).astype(np.float32)
+
+
 class ExemplarSegmenter:
-    def __init__(self, models_dir, platform, backbone="efficientvit", k_slots=1, timings=None):
+    def __init__(self, models_dir, platform, backbone="efficientvit", k_slots=1, timings=None,
+                 variant=None):
+        """variant: None -> pcs_*_k{K}_fp16_*.rknn; "p2c" -> 36x36 maskless graphs
+        pcs_geo_k1_p2c / pcs_grounding_k1_p2c (no txt_mask/geo_mask inputs)."""
         self.dir, self.platform, self.k = models_dir, platform, k_slots
+        self.variant = variant
+        self.pool = 2 if variant and variant.startswith("p2") else 1
+        self.compact = bool(variant and variant.endswith("c"))
+        tag = f"_{variant}" if variant else ""
         self.const = load_constants(os.path.join(models_dir, "grounding_const.npz"))
         core = RKNNLite.NPU_CORE_0_1_2 if platform == "rk3588" else RKNNLite.NPU_CORE_0
         self.encoder = self._load(models_dir, f"pcs_encoder_{backbone}_fp16_{platform}.rknn", core)
-        self.geo = self._load(models_dir, f"pcs_geo_k{k_slots}_fp16_{platform}.rknn", core)
-        self.grounding = self._load(models_dir, f"pcs_grounding_k{k_slots}_fp16_{platform}.rknn", core)
+        self.geo = self._load(models_dir, f"pcs_geo_k{k_slots}{tag}_fp16_{platform}.rknn", core)
+        self.grounding = self._load(models_dir, f"pcs_grounding_k{k_slots}{tag}_fp16_{platform}.rknn", core)
         self.fpn = None
         self.orig_hw = None
         self.timings = timings if timings is not None else {}
@@ -63,13 +77,21 @@ class ExemplarSegmenter:
                            (boxes[:, 2] - boxes[:, 0]) / w, (boxes[:, 3] - boxes[:, 1]) / h], 1).astype(np.float32)
         t0 = time.perf_counter()
         gi = prepare_geo_inputs(cxcywh, labels, self.fpn[2], self.const, self.k)
+        if self.pool > 1:
+            # reference RoIAlign runs on the pooled LN(fpn2) map (mem is pooled in-graph)
+            pooled_ln = layer_norm_channels(_avg_pool_np(self.fpn[2], self.pool),
+                                            self.const["geo_ln_weight"], self.const["geo_ln_bias"])
+            gi["roi"] = roi_crop(pooled_ln, gi["boxes"], out_size=7).astype(np.float32)
         geo_embeds = rknn_run(self.geo, [gi[n] for n in GEO_INPUTS])[0]
-        geo_mask = np.concatenate([gi["box_mask"], np.zeros((1, 1), np.float32)], 1)
         c = self.const
-        out = rknn_run(self.grounding, [
-            self.fpn[0], self.fpn[1], self.fpn[2],
-            c["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :],
-            c["language_features"], c["language_mask"], geo_embeds, geo_mask])
+        inputs = [self.fpn[0], self.fpn[1], self.fpn[2],
+                  c["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :]]
+        if self.compact:
+            inputs += [c["language_features_valid"], geo_embeds]
+        else:
+            geo_mask = np.concatenate([gi["box_mask"], np.zeros((1, 1), np.float32)], 1)
+            inputs += [c["language_features"], c["language_mask"], geo_embeds, geo_mask]
+        out = rknn_run(self.grounding, inputs)
         pred_logits, pred_boxes, presence, mask_embeds, pixel_embeds = out
         self.timings["select_ms"] = (time.perf_counter() - t0) * 1e3
         probs, keep = scores_and_select(pred_logits, presence, threshold)

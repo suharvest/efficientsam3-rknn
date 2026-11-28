@@ -282,6 +282,44 @@ def lower_sign(m, eps=1e-6):
     return c
 
 
+def lift_softmax_probabilities(m, s=64.0):
+    """Softmax -> MatMul(P, V): scale P by `s` before the MatMul and undo it after.
+
+    Peaked attention leaves most probabilities near 1e-5, i.e. fp16 subnormals; the NPU
+    MatMul drops them (measured 6% error on the decoder's 201x1296 cross-attention PV
+    while the softmax output itself was exact). Exact in real arithmetic.
+    Returns the number of attention blocks rewritten."""
+    g = m.graph
+    users = {}
+    for n in g.node:
+        for i in n.input:
+            users.setdefault(i, []).append(n)
+    out_nodes, c, undo = [], 0, {}
+    for n in g.node:
+        out_nodes.append(n)
+        if n.op_type == "Softmax":
+            p = n.output[0]
+            mm = [u for u in users.get(p, []) if u.op_type == "MatMul" and u.input[0] == p]
+            if len(mm) == 1 and len(users[p]) == 1:
+                mm = mm[0]
+                ps = f"{p}_lifted"
+                g.initializer.append(numpy_helper.from_array(np.array(s, np.float32), ps + "_c"))
+                out_nodes.append(helper.make_node("Mul", [p, ps + "_c"], [ps], name=ps))
+                mm.input[0] = ps
+                orig = mm.output[0]
+                mm.output[0] = orig + "_lifted"
+                undo[id(mm)] = (orig, mm.output[0])
+                c += 1
+        if id(n) in undo:  # right after the MatMul: undo the scale under the original name
+            orig, lifted = undo[id(n)]
+            inv = orig + "_invscale"
+            g.initializer.append(numpy_helper.from_array(np.array(1.0 / s, np.float32), inv + "_c"))
+            out_nodes.append(helper.make_node("Mul", [lifted, inv + "_c"], [orig], name=inv))
+    del g.node[:]
+    g.node.extend(out_nodes)
+    return c
+
+
 def fold(src, dst, scale_attn=True):
     m = onnx.load(src)
     n_id, n_cast = drop_castlike(m)
@@ -318,13 +356,15 @@ def fold(src, dst, scale_attn=True):
     n_slice = clamp_open_slices(m)  # after folding: Slice bounds must be initializers
     n_clip = minmax_to_clip(m)
     n_sign = lower_sign(m)
+    n_lift = lift_softmax_probabilities(m)
     m.ir_version = 8
     onnx.checker.check_model(m)
     onnx.save(m, dst)
     print(f"{dst}: folded {len(added)} Constant nodes -> initializers, removed {n_id} CastLike "
           f"(identity) / replaced {n_cast} with Cast, clamped {n_slice} open Slice ends, "
           f"scaled {n_attn // 2} linear-attention MatMuls (x2^-4), split-K on {n_split}, "
-          f"rewrote {n_clip} Min/Max/Clip bounds, lowered {n_sign} Sign, {len(keep)} nodes left")
+          f"rewrote {n_clip} Min/Max/Clip bounds, lowered {n_sign} Sign, lifted {n_lift} softmax->MatMul, "
+          f"{len(keep)} nodes left")
 
 
 if __name__ == "__main__":

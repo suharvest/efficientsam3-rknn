@@ -41,9 +41,15 @@ PREFIXES = ("transformer.", "geometry_encoder.", "dot_prod_scoring.", "segmentat
 ap = argparse.ArgumentParser()
 ap.add_argument("--pool", type=int, default=1,
                 help="avg-pool factor for the 72x72 token map (2 -> 36x36)")
+ap.add_argument("--compact", action="store_true",
+                help="K=1, no padding slots / no key-padding masks anywhere")
 ARGS = ap.parse_args()
 POOL = ARGS.pool
+COMPACT = ARGS.compact
 SUFFIX = f"_p{POOL}" if POOL != 1 else ""
+if COMPACT:
+    SUFFIX += "c"
+    KS = (1,)
 
 
 def collect_constants(model):
@@ -54,9 +60,14 @@ def collect_constants(model):
     bo = state["backbone_out"]
     txt = model.backbone.forward_text(["visual"], device="cpu")
     ln = model.geometry_encoder.img_pre_norm
+    lang_feat = txt["language_features"].detach().float().numpy()
+    lang_mask = txt["language_mask"].detach().float().numpy()
+    valid = lang_mask[0] < 0.5  # 0 = valid token, 1 = padding
+    print(f"valid text tokens: {valid.sum()} / {len(valid)}")
     const = {
-        "language_features": txt["language_features"].detach().float().numpy(),
-        "language_mask": txt["language_mask"].detach().float().numpy(),
+        "language_features": lang_feat,
+        "language_mask": lang_mask,
+        "language_features_valid": lang_feat[valid],  # (3,1,256) for --compact
         "vision_pos_enc_l2": bo["vision_pos_enc"][2].detach().float().numpy(),
         "geo_ln_weight": ln.weight.detach().float().numpy(),
         "geo_ln_bias": ln.bias.detach().float().numpy(),
@@ -100,8 +111,8 @@ def sanity_check(model, geo_w, gr_w, const, fpn, proc, state):
         outs = gr_w(*[torch.from_numpy(x) for x in fpn],
                     torch.from_numpy(const["vision_pos_enc_l2"]).flatten(2).permute(2, 0, 1),
                     torch.from_numpy(const["language_features"]),
-                    torch.from_numpy(const["language_mask"]),
-                    geo_ref, torch.zeros(1, 2))
+                    geo_ref, torch.from_numpy(const["language_mask"]),
+                    torch.zeros(1, 2))
     logits, boxes_p, pres, mask_emb, pix = [o.numpy() for o in outs]
     print(f"[sanity] logits err: {np.abs(logits - out['pred_logits'].numpy()).max():.3e}")
     print(f"[sanity] boxes  err: {np.abs(boxes_p - out['pred_boxes'].numpy()).max():.3e}")
@@ -116,8 +127,8 @@ def main():
     t0 = time.time()
     model = build_model(CKPT, backbone_type="efficientvit", model_name="b1",
                         enable_inst_interactivity=False, exported_prefixes=PREFIXES)
-    geo_w = GeoEncoderWrapper(model, pool=POOL).eval()
-    gr_w = GroundingWrapper(model, pool=POOL).eval()
+    geo_w = GeoEncoderWrapper(model, pool=POOL, compact=COMPACT).eval()
+    gr_w = GroundingWrapper(model, pool=POOL, compact=COMPACT).eval()
     if POOL != 1:
         # decoder boxRPB coord cache is pre-sized for 72x72; the static
         # compilable_stored_size == (H, W) check must hit for torch.export.
@@ -127,7 +138,7 @@ def main():
         dec.compilable_stored_size = (side, side)
         dec.coord_cache = {}
     const, fpn, proc, state = collect_constants(model)
-    if POOL == 1:
+    if POOL == 1 and not COMPACT:
         sanity_check(model, geo_w, gr_w, const, fpn, proc, state)
     else:
         print(f"[sanity] skipped (pool={POOL}: reference is the patched upstream "
@@ -152,15 +163,19 @@ def main():
         t = time.time()
         fpns = [torch.zeros(1, 256, s, s) for s in (288, 144, 72)]
         img_pos = torch.zeros(5184, 1, 256)
-        txt_feats = torch.zeros(32, 1, 256)
-        txt_mask = torch.zeros(1, 32)
         geo_embeds = torch.zeros(k + 1, 1, 256)
-        geo_mask = torch.zeros(1, k + 1)
+        if COMPACT:
+            args = (*fpns, img_pos, torch.zeros(3, 1, 256), geo_embeds)
+            names = ["fpn0", "fpn1", "fpn2", "img_pos", "txt_feats", "geo_embeds"]
+        else:
+            args = (*fpns, img_pos, torch.zeros(32, 1, 256), geo_embeds,
+                    torch.zeros(1, 32), torch.zeros(1, k + 1))
+            names = ["fpn0", "fpn1", "fpn2", "img_pos", "txt_feats", "geo_embeds",
+                     "txt_mask", "geo_mask"]
         export_dynamo_opset17(
-            gr_w, (*fpns, img_pos, txt_feats, txt_mask, geo_embeds, geo_mask),
+            gr_w, args,
             os.path.join(MODELS, f"pcs_grounding_k{k}{SUFFIX}.onnx"),
-            input_names=["fpn0", "fpn1", "fpn2", "img_pos", "txt_feats", "txt_mask",
-                         "geo_embeds", "geo_mask"],
+            input_names=names,
             output_names=["pred_logits", "pred_boxes", "presence",
                           "mask_embeds", "pixel_embeds"])
         fold(os.path.join(MODELS, f"pcs_grounding_k{k}{SUFFIX}.onnx"),

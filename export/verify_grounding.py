@@ -34,11 +34,16 @@ PREFIXES = ("transformer.", "geometry_encoder.", "dot_prod_scoring.", "segmentat
 ap = argparse.ArgumentParser()
 ap.add_argument("--pool", type=int, default=1,
                 help="avg-pool factor for the 72x72 token map (2 -> 36x36)")
+ap.add_argument("--compact", action="store_true",
+                help="verify the maskless K=1 compact graphs (reference unchanged)")
 ARGS = ap.parse_args()
 POOL = ARGS.pool
+COMPACT = ARGS.compact
 SUFFIX = f"_p{POOL}" if POOL != 1 else ""
-GOLDEN = ("golden_grounding_p2.npz" if POOL == 2 else
-          f"golden_grounding{SUFFIX}.npz")
+if COMPACT:
+    SUFFIX += "c"
+GOLDEN = (f"golden_grounding{SUFFIX}.npz" if COMPACT or POOL == 2 else
+          "golden_grounding.npz")
 CASES = [
     ("groceries_k1", "groceries.jpg", [(375, 205, 445, 335)], 1),
     ("truck_k1", "truck.jpg", [(425, 600, 700, 875)], 1),
@@ -46,6 +51,14 @@ CASES = [
     ("groceries_k2_masked", "groceries.jpg", [(375, 205, 445, 335)], 2),
     ("groceries_k3", "groceries.jpg",
      [(375, 205, 445, 335), (620, 320, 690, 420), (500, 400, 570, 480)], 3),
+]
+# compact: K=1 only; assets dir has just 3 images, so the 3rd/4th cases use two
+# different exemplar boxes on test_image.jpg (kids on a basketball court).
+CASES_COMPACT = [
+    ("groceries_k1", "groceries.jpg", [(375, 205, 445, 335)], 1),
+    ("truck_k1", "truck.jpg", [(425, 600, 700, 875)], 1),
+    ("testimg_kid_k1", "test_image.jpg", [(360, 285, 500, 660)], 1),
+    ("testimg_kid2_k1", "test_image.jpg", [(960, 320, 1130, 600)], 1),
 ]
 
 
@@ -130,14 +143,20 @@ def run_onnx(sess_geo, sess_gr, fpn, boxes_cxcywh, const, k_slots):
                                         const["geo_ln_weight"], const["geo_ln_bias"])
         gi["roi"] = roi_crop(pooled_ln, gi["boxes"], out_size=7).astype(np.float32)
     geo_embeds = sess_geo.run(["geo_embeds"], gi)[0]
-    geo_mask = np.concatenate([gi["box_mask"], np.zeros((1, 1), np.float32)], 1)
     inp = {"fpn0": fpn[0], "fpn1": fpn[1], "fpn2": fpn[2],
-           "img_pos": const["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :],
-           "txt_feats": const["language_features"],
-           "txt_mask": const["language_mask"],
-           "geo_embeds": geo_embeds, "geo_mask": geo_mask}
-    return sess_gr.run(["pred_logits", "pred_boxes", "presence", "mask_embeds",
-                        "pixel_embeds"], inp)
+           "img_pos": const["vision_pos_enc_l2"][0].reshape(256, -1).T[:, None, :]}
+    if COMPACT:
+        inp["txt_feats"] = const["language_features_valid"]
+        inp["geo_embeds"] = geo_embeds
+    else:
+        inp["txt_feats"] = const["language_features"]
+        inp["txt_mask"] = const["language_mask"]
+        inp["geo_embeds"] = geo_embeds
+        inp["geo_mask"] = np.concatenate([gi["box_mask"],
+                                          np.zeros((1, 1), np.float32)], 1)
+    out = sess_gr.run(["pred_logits", "pred_boxes", "presence", "mask_embeds",
+                       "pixel_embeds"], inp)
+    return out, geo_embeds
 
 
 def mask_iou(a, b):
@@ -170,21 +189,23 @@ def main():
                         enable_inst_interactivity=False, exported_prefixes=PREFIXES)
     proc = Sam3Processor(model, confidence_threshold=0.3)
     const = load_constants(os.path.join(ROOT, "models", "grounding_const.npz"))
+    ks = (1,) if COMPACT else (1, 2, 3)
     sess = {k: (ort.InferenceSession(os.path.join(ROOT, "models", f"pcs_geo_k{k}{SUFFIX}.onnx")),
                 ort.InferenceSession(os.path.join(ROOT, "models", f"pcs_grounding_k{k}{SUFFIX}.onnx")))
-            for k in (1, 2, 3)}
+            for k in ks}
     golden = {}
     save = {}
     baselines = {}
     passed = []
-    for name, img_name, boxes_px, k in CASES:
+    for name, img_name, boxes_px, k in (CASES_COMPACT if COMPACT else CASES):
         img = Image.open(os.path.join(ROOT, "upstream/sam3/assets/images", img_name)).convert("RGB")
         ref, fpn = run_baseline(model, proc, img, boxes_px)
         W, H = img.size
         boxes = np.array([[(x0 + x1) / 2 / W, (y0 + y1) / 2 / H,
                            (x1 - x0) / W, (y1 - y0) / H] for x0, y0, x1, y1 in boxes_px],
                          np.float32)
-        onnx_out = run_onnx(*sess[k], fpn, boxes, const, k)
+        onnx_out, geo_embeds = run_onnx(*sess[k], fpn, boxes, const, k)
+        save[f"{name}_geo_ref"] = geo_embeds  # board-side reference
         if name.endswith("_masked"):
             ref = baselines["groceries_k1"]  # padded slot must not change anything
         elif k == 1:

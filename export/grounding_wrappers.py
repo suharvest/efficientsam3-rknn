@@ -48,10 +48,11 @@ class GeoEncoderWrapper(nn.Module):
     mem/mem_pos: (5184,1,256) raw fpn2 / vision_pos_enc[-1], seq-first.
     """
 
-    def __init__(self, sam3_model, pool=1):
+    def __init__(self, sam3_model, pool=1, compact=False):
         super().__init__()
         self.geo = sam3_model.geometry_encoder
         self.pool = pool
+        self.compact = compact  # K=1 all-valid: no tgt_key_padding_mask
 
     def forward(self, roi, boxes, labels, box_mask, mem, mem_pos):
         g = self.geo
@@ -68,8 +69,11 @@ class GeoEncoderWrapper(nn.Module):
         # append the CLS token (concat_padded_sequences with empty points seq)
         cls = g.cls_embed.weight.view(1, 1, -1)
         embeds = torch.cat([emb, cls], dim=0)  # (K+1,1,256)
-        mask = torch.cat([box_mask > 0.5,
-                          torch.zeros(1, 1, dtype=torch.bool)], dim=1)  # (1,K+1)
+        if self.compact and k == 1:
+            mask = None  # both tokens (box + CLS) valid -> no padding mask
+        else:
+            mask = torch.cat([box_mask > 0.5,
+                              torch.zeros(1, 1, dtype=torch.bool)], dim=1)  # (1,K+1)
         embeds = g.norm(g.final_proj(embeds))
         mem = pool_seq(mem, self.pool)
         mem_pos = pool_seq(mem_pos, self.pool)
@@ -91,18 +95,20 @@ class GroundingWrapper(nn.Module):
       mask_embeds (200,256), pixel_embeds (1,256,288,288)
     """
 
-    def __init__(self, sam3_model, pool=1):
+    def __init__(self, sam3_model, pool=1, compact=False):
         super().__init__()
         self.enc = sam3_model.transformer.encoder
         self.dec = sam3_model.transformer.decoder
         self.seg = sam3_model.segmentation_head
         self.score = sam3_model.dot_prod_scoring
         self.pool = pool
+        # compact: txt_feats is pre-sliced to the 3 valid tokens, no masks anywhere
+        self.compact = compact
         assert not sam3_model.supervise_joint_box_scores
         assert self.seg.presence_head is None and not self.seg.aux_masks
 
-    def forward(self, fpn0, fpn1, fpn2, img_pos, txt_feats, txt_mask,
-                geo_embeds, geo_mask):
+    def forward(self, fpn0, fpn1, fpn2, img_pos, txt_feats, geo_embeds,
+                txt_mask=None, geo_mask=None):
         side = 72 // self.pool
         if self.pool == 1:
             src = fpn2.flatten(2).permute(2, 0, 1)  # (5184,1,256)
@@ -112,7 +118,10 @@ class GroundingWrapper(nn.Module):
             src_pos = pool_seq(img_pos, self.pool)
         img_feats = [src]
         prompt = torch.cat([txt_feats, geo_embeds], dim=0)
-        prompt_mask = torch.cat([txt_mask > 0.5, geo_mask > 0.5], dim=1)  # (1,32+K+1) bool
+        if self.compact:
+            prompt_mask = None  # all prompt tokens valid; padding slots removed
+        else:
+            prompt_mask = torch.cat([txt_mask > 0.5, geo_mask > 0.5], dim=1)
         memory = self.enc(src=img_feats, src_key_padding_mask=None,
                           src_pos=[src_pos], prompt=prompt,
                           prompt_pos=torch.zeros_like(prompt),
@@ -128,7 +137,10 @@ class GroundingWrapper(nn.Module):
             apply_dac=False)
         hs = hs.transpose(1, 2)           # (L,1,200,256)
         ref_boxes = ref_boxes.transpose(1, 2)
-        pred_logits = self.score(hs, prompt, prompt_mask)[-1]       # (1,200,1)
+        if self.compact:
+            pred_logits = self._score_all_valid(hs, prompt)            # (1,200,1)
+        else:
+            pred_logits = self.score(hs, prompt, prompt_mask)[-1]      # (1,200,1)
         pred_boxes = (inverse_sigmoid(ref_boxes)
                       + self.dec.bbox_embed(hs)).sigmoid()[-1]       # (1,200,4)
         presence = pres_out.transpose(1, 2)[-1]                      # (1,1)
@@ -146,3 +158,16 @@ class GroundingWrapper(nn.Module):
         inst = self.seg.instance_seg_head(pixel)                     # (1,256,288,288)
         mask_embeds = self.seg.mask_predictor.mask_embed(hs[-1])[0]  # (200,256)
         return pred_logits, pred_boxes, presence, mask_embeds, inst
+
+    def _score_all_valid(self, hs, prompt):
+        """DotProductScoring with every prompt token valid (no mask tensor):
+        mean_pool_text((p*1).sum/seq) == p.sum/seq; identical float ops, and no
+        Not/Where/Greater ops leak into the exported graph."""
+        s = self.score
+        p = s.prompt_mlp(prompt) if s.prompt_mlp is not None else prompt
+        pooled = p.sum(dim=0) / p.shape[0]                            # (bs, 256)
+        scores = torch.matmul(s.hs_proj(hs),
+                              s.prompt_proj(pooled).unsqueeze(-1)) * s.scale
+        if s.clamp_logits:
+            scores = scores.clamp(min=-s.clamp_max_val, max=s.clamp_max_val)
+        return scores[-1]
