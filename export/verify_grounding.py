@@ -108,6 +108,7 @@ def main():
     golden = {}
     save = {}
     baselines = {}
+    passed = []
     for name, img_name, boxes_px, k in CASES:
         img = Image.open(os.path.join(ROOT, "upstream/sam3/assets/images", img_name)).convert("RGB")
         ref, fpn = run_baseline(model, proc, img, boxes_px)
@@ -120,7 +121,7 @@ def main():
             ref = baselines["groceries_k1"]  # padded slot must not change anything
         elif k == 1:
             baselines[name] = ref
-        check_case(name, ref, onnx_out, golden)
+        passed.append(bool(check_case(name, ref, onnx_out, golden)))
         for i, f in enumerate(fpn):
             save[f"{name}_fpn{i}"] = f
         save[f"{name}_boxes_cxcywh"] = boxes
@@ -128,7 +129,9 @@ def main():
             save[f"{name}_ref_{key}"] = ref[key].numpy()
     np.savez(os.path.join(ROOT, "models", "golden_grounding.npz"), **save)
     print("saved models/golden_grounding.npz")
+    print(f"{sum(passed)}/{len(passed)} cases PASS")
+    return 0 if passed and all(passed) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

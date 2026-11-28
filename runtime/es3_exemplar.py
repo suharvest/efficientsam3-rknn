@@ -83,6 +83,6 @@ class ExemplarSegmenter:
         masks, low_res = None, None
         if len(keep):
             low_res = masks_from_embeds(mask_embeds[keep], pixel_embeds)  # (N,288,288) logits
-            masks = logits_to_masks(low_res[:, None], (h, w))
+            masks = logits_to_masks(low_res[None], (h, w))  # (1,N,288,288) -> (N,H,W)
         return {"boxes": xyxy[keep], "scores": probs[keep], "masks": masks, "probs": probs,
                 "boxes_all": xyxy, "low_res": low_res}
