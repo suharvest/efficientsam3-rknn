@@ -25,7 +25,8 @@ def rknn_run(rk, tensors):
     silently reinterprets NCHW data, producing garbage (measured: mask IoU 0.1).
     Outputs of these models come back in NCHW.
     """
-    out = rk.inference(inputs=list(tensors), data_format=["nchw"] * len(tensors))
+    fmts = ["nchw" if getattr(t, "ndim", 0) == 4 else "nhwc" for t in tensors]  # only 4-D inputs carry a layout
+    out = rk.inference(inputs=list(tensors), data_format=fmts)
     return out if isinstance(out, (list, tuple)) else [out]
 
 

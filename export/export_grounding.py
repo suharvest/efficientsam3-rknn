@@ -20,6 +20,7 @@ from PIL import Image
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "upstream", "sam3"))
 sys.path.insert(0, os.path.join(ROOT, "export"))
+sys.path.insert(0, os.path.join(ROOT, "runtime"))
 torch.set_num_threads(16)
 torch.manual_seed(0)
 np.random.seed(0)

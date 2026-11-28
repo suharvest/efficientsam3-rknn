@@ -207,6 +207,81 @@ def split_k_matmul(m, max_chunk=128):
     return done
 
 
+def _clip_node(x, outs, name, lo, hi, g):
+    """Clip(x, min, max) in the opset-13 form (bounds as scalar float inputs)."""
+    ins = [x]  # Clip inputs are positional: (x, min, max); keep the slots
+    for tag, v in (("lo", lo), ("hi", hi)):
+        if v is not None:
+            nm = f"{name}_{tag}"
+            g.initializer.append(numpy_helper.from_array(np.array(v, np.float32), nm))
+            ins.append(nm)
+        elif tag == "lo" and hi is not None:
+            ins.append("")
+    return helper.make_node("Clip", ins, outs, name=name)
+
+
+def minmax_to_clip(m):
+    """`Max(x, c)` / `Min(x, c)` with a scalar c -> `Clip(x, min=c)` / `Clip(x, max=c)`;
+    consecutive Clips are merged. The toolkit's fuse pass crashes in infer_shapes on
+    the exporter's Max+Min+Clip form of torch.clamp (KeyError on the Max output)."""
+    g = m.graph
+    inits = {t.name: numpy_helper.to_array(t) for t in g.initializer}
+    bounds = {}  # output name -> (min, max)
+
+    prod = {o: n for n in g.node for o in n.output}
+
+    def scalar(name):  # scalar initializer, or a Cast of one (dynamo emits Cast(eps))
+        if name in inits:
+            return float(inits[name].reshape(-1)[0])
+        p = prod.get(name)
+        if p is not None and p.op_type == "Cast" and p.input[0] in inits:
+            return float(inits[p.input[0]].reshape(-1)[0])
+        return None
+
+    nodes, n_fix = [], 0
+    for n in g.node:
+        if n.op_type in ("Max", "Min") and len(n.input) == 2:
+            c = next((scalar(i) for i in n.input if scalar(i) is not None), None)
+            if c is not None:
+                x = next(i for i in n.input if scalar(i) is None)
+                lo, hi = (c, None) if n.op_type == "Max" else (None, c)
+                nodes.append(_clip_node(x, list(n.output), n.name, lo, hi, g))
+                n_fix += 1
+                continue
+        nodes.append(n)
+    del g.node[:]
+    g.node.extend(nodes)
+    return n_fix
+
+
+def lower_sign(m, eps=1e-6):
+    """Sign(x) -> Clip(x / (|x| + eps), -1, 1).
+
+    librknnrt 2.3.2 has no CPU implementation of Sign (segfault at init_runtime).
+    Upstream uses it only in the symmetric-log box-delta transform
+    (decoder.py:372: sign(d) * log2(|d| + 1)), where |d| < eps makes the log term
+    ~0, so the epsilon is immaterial. Returns the number of nodes rewritten."""
+    g = m.graph
+    nodes, c = [], 0
+    for n in g.node:
+        if n.op_type == "Sign":
+            x, out = n.input[0], n.output[0]
+            e = f"{n.name}_eps"; a = f"{n.name}_abs"; d = f"{n.name}_div"
+            g.initializer.append(numpy_helper.from_array(np.array(eps, np.float32), e))
+            g.initializer.append(numpy_helper.from_array(np.array(-1.0, np.float32), d + "_lo"))
+            g.initializer.append(numpy_helper.from_array(np.array(1.0, np.float32), d + "_hi"))
+            nodes += [helper.make_node("Abs", [x], [a], name=a),
+                      helper.make_node("Add", [a, e], [a + "_e"], name=a + "_e"),
+                      helper.make_node("Div", [x, a + "_e"], [d], name=d),
+                      helper.make_node("Clip", [d, d + "_lo", d + "_hi"], [out], name=n.name)]
+            c += 1
+        else:
+            nodes.append(n)
+    del g.node[:]
+    g.node.extend(nodes)
+    return c
+
+
 def fold(src, dst, scale_attn=True):
     m = onnx.load(src)
     n_id, n_cast = drop_castlike(m)
@@ -241,13 +316,15 @@ def fold(src, dst, scale_attn=True):
     g.node.extend(keep)
     g.initializer.extend(added)
     n_slice = clamp_open_slices(m)  # after folding: Slice bounds must be initializers
+    n_clip = minmax_to_clip(m)
+    n_sign = lower_sign(m)
     m.ir_version = 8
     onnx.checker.check_model(m)
     onnx.save(m, dst)
     print(f"{dst}: folded {len(added)} Constant nodes -> initializers, removed {n_id} CastLike "
           f"(identity) / replaced {n_cast} with Cast, clamped {n_slice} open Slice ends, "
           f"scaled {n_attn // 2} linear-attention MatMuls (x2^-4), split-K on {n_split}, "
-          f"{len(keep)} nodes left")
+          f"rewrote {n_clip} Min/Max/Clip bounds, lowered {n_sign} Sign, {len(keep)} nodes left")
 
 
 if __name__ == "__main__":
