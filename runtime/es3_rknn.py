@@ -18,6 +18,17 @@ from es3_prompt import NumpyPromptEncoder
 RESOLUTION = 1008
 
 
+def rknn_run(rk, tensors):
+    """rknnlite.inference with explicit layout.
+
+    RKNN models describe 4-D inputs as NHWC. rknnlite does no shape check and
+    silently reinterprets NCHW data, producing garbage (measured: mask IoU 0.1).
+    Outputs of these models come back in NCHW.
+    """
+    out = rk.inference(inputs=list(tensors), data_format=["nchw"] * len(tensors))
+    return out if isinstance(out, (list, tuple)) else [out]
+
+
 def preprocess(img):
     """PIL.Image RGB (or uint8 HxWx3 array) -> float32 (1,3,1008,1008), same as the host transform."""
     if isinstance(img, np.ndarray):
@@ -42,7 +53,10 @@ def logits_to_masks(low_res, orig_hw):
 
 
 class Es3RknnSegmenter:
-    def __init__(self, models_dir, platform, core_mask=RKNNLite.NPU_CORE_0_1_2, want_n=(2, 3, 4, 5, 6, 7, 9)):
+    def __init__(self, models_dir, platform, core_mask=None, want_n=(2, 3, 4, 5, 6, 7, 9)):
+        # RK3588: three NPU cores; RK3576: one core, multi-core masks are rejected.
+        if core_mask is None:
+            core_mask = RKNNLite.NPU_CORE_0_1_2 if platform == "rk3588" else RKNNLite.NPU_CORE_0
         self.prompt = NumpyPromptEncoder(os.path.join(models_dir, "prompt_weights.npz"))
         self.decoders = {}
         self._load(os.path.join(models_dir, f"encoder_fp16_{platform}.rknn"), core_mask)
@@ -71,7 +85,7 @@ class Es3RknnSegmenter:
         else:
             w, h = img.size
         self.orig_hw = (h, w)
-        emb, hr0, hr1 = self.encoder.inference(inputs=[preprocess(img)])
+        emb, hr0, hr1 = rknn_run(self.encoder, [preprocess(img)])
         self.features = (emb, hr0, hr1)
         return self
 
@@ -84,7 +98,7 @@ class Es3RknnSegmenter:
         if n not in self.decoders:
             raise ValueError(f"prompt needs {n} tokens; available decoders: {sorted(self.decoders)}")
         emb, hr0, hr1 = self.features
-        low_res, scores = self.decoders[n].inference(inputs=[emb, hr0, hr1, sparse, dense])
+        low_res, scores = rknn_run(self.decoders[n], [emb, hr0, hr1, sparse, dense])
         low_res = np.clip(low_res[0], -32.0, 32.0)
         scores = scores[0]
         return logits_to_masks(low_res[None], self.orig_hw), scores, low_res
