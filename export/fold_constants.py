@@ -138,10 +138,79 @@ def scale_linear_attention(m, k=4):
     return c
 
 
+def split_k_matmul(m, max_chunk=128):
+    """Split the K reduction of the long-attention MatMuls into n chunks.
+
+    The RK3588 NPU accumulates fp16 MatMuls in fp16; summing K=3969 products gives
+    ~sqrt(K)*2^-11 relative error (measured 2-8% at the FPN outputs). With chunks of
+    <= max_chunk terms the partial sums stay accurate; the partials are then added.
+    Mathematically exact. Requires equal batch dims on both inputs, e.g.
+    A[1,16,17,K] @ B[1,16,K,16]. Returns the number of MatMuls split.
+    """
+    g = m.graph
+    inferred = shape_inference.infer_shapes(m)
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+              for v in list(inferred.graph.value_info) + list(g.input)}
+    done = 0
+    for n in list(g.node):
+        if n.op_type != "MatMul" or n.input[0] not in shapes or n.input[1] not in shapes:
+            continue
+        sa, sb = shapes[n.input[0]], shapes[n.input[1]]
+        if len(sa) < 2 or len(sb) != len(sa) or sa[-1] < 1024 or sb[-2] != sa[-1] or sb[:-2] != sa[:-2]:
+            continue
+        K, M = sa[-1], sb[-1]
+        nchunk = next((k for k in range(1, K + 1) if K % k == 0 and K // k <= max_chunk), None)
+        if not nchunk:
+            continue
+        c = K // nchunk
+        batch, d = sa[:-2], sa[-2]
+        tag = n.output[0]
+        cons = [u for u in g.node if tag in u.input]
+        A2, B2, O2, tmp = f"{tag}_A2", f"{tag}_B2", f"{tag}_O2", f"{tag}_sum"
+        new = [
+            helper.make_node("Reshape", [n.input[0], f"{tag}_shA"], [A2], name=f"{tag}_rA"),
+            helper.make_node("Reshape", [n.input[1], f"{tag}_shB"], [B2], name=f"{tag}_rB"),
+            helper.make_node("Transpose", [A2], [f"{tag}_A3"], perm=[*range(len(batch)), len(batch) + 1, len(batch), len(batch) + 2], name=f"{tag}_tA"),
+            helper.make_node("MatMul", [f"{tag}_A3", B2], [O2], name=f"{tag}_mm"),
+        ]
+        g.initializer.append(numpy_helper.from_array(np.array(batch + [d, nchunk, c], np.int64), f"{tag}_shA"))
+        g.initializer.append(numpy_helper.from_array(np.array(batch + [nchunk, c, M], np.int64), f"{tag}_shB"))
+        # O2: batch + [nchunk, d, M] -> reduce axis len(batch) with an add tree
+        nodes = list(g.node)
+        pos = nodes.index(n)
+        body = []
+        del nodes[pos]
+        # Gather each chunk (drops the nchunk axis), then an add tree
+        level = []
+        for i in range(nchunk):
+            g.initializer.append(numpy_helper.from_array(np.array(i, np.int64), f"{tag}_ax{i}"))  # scalar: axis is dropped
+            body.append(helper.make_node("Gather", [O2, f"{tag}_ax{i}"], [f"{tag}_g{i}"], axis=len(batch), name=f"{tag}_g{i}"))
+            level.append(f"{tag}_g{i}")
+        k = 0
+        while len(level) > 1:
+            nxt = []
+            for i in range(0, len(level), 2):
+                if i + 1 == len(level):
+                    nxt.append(level[i])
+                else:
+                    o = f"{tag}_s{k}"; k += 1
+                    body.append(helper.make_node("Add", [level[i], level[i + 1]], [o], name=o))
+                    nxt.append(o)
+            level = nxt
+        # the final tensor carries the graph name of the original MatMul output
+        body.append(helper.make_node("Identity", [level[0]], [tag], name=f"{tag}_id"))
+        nodes[pos:pos] = new + body
+        del g.node[:]
+        g.node.extend(nodes)
+        done += 1
+    return done
+
+
 def fold(src, dst):
     m = onnx.load(src)
     n_id, n_cast = drop_castlike(m)
     n_attn = scale_linear_attention(m)
+    n_split = split_k_matmul(m)
     g = m.graph
     keep, added = [], []
     for n in g.node:
@@ -172,7 +241,8 @@ def fold(src, dst):
     onnx.save(m, dst)
     print(f"{dst}: folded {len(added)} Constant nodes -> initializers, removed {n_id} CastLike "
           f"(identity) / replaced {n_cast} with Cast, clamped {n_slice} open Slice ends, "
-          f"scaled {n_attn // 2} linear-attention MatMuls (x2^-4), {len(keep)} nodes left")
+          f"scaled {n_attn // 2} linear-attention MatMuls (x2^-4), split-K on {n_split}, "
+          f"{len(keep)} nodes left")
 
 
 if __name__ == "__main__":
