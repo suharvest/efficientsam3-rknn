@@ -15,6 +15,20 @@ from tempfile import TemporaryDirectory
 
 COMPATIBLE = {"rk3576": b"rockchip,rk3576", "rk3588": b"rockchip,rk3588"}
 DEVICE_TREE = Path("/proc/device-tree/compatible")
+DEFAULT_BUNDLES = {"rk3576": "rk3576-hybrid-dma", "rk3588": "rk3588-fp16-r1"}
+ROCK_5T_AFFINITY = set(range(4, 8))
+
+
+def board_compatible():
+    return set(DEVICE_TREE.read_bytes().split(b"\0"))
+
+
+def default_profile(profiles_dir, compatible):
+    targets = [target for target, marker in COMPATIBLE.items() if marker in compatible]
+    if len(targets) != 1:
+        raise ValueError("device tree must identify exactly one supported Rockchip target to select a default")
+    root = profiles_dir if profiles_dir is not None else Path.home() / "es3rk" / "profiles"
+    return root / DEFAULT_BUNDLES[targets[0]] / "profile.json"
 
 
 def unique_object(pairs):
@@ -57,7 +71,7 @@ def inspect_tree(root, profile):
     return files, dirs
 
 
-def verify(profile):
+def verify(profile, *, compatible=None):
     if not stat.S_ISDIR(profile.parent.lstat().st_mode):
         raise ValueError("bundle root must be a directory, without a symlink alias")
     if not stat.S_ISREG(profile.lstat().st_mode):
@@ -71,8 +85,9 @@ def verify(profile):
     target = config["target"]
     if not isinstance(target, str) or target not in COMPATIBLE:
         raise ValueError(f"invalid profile target: {target!r}")
-    compatible = DEVICE_TREE.read_bytes().split(b"\0")
-    if set(compatible).intersection(COMPATIBLE.values()) != {COMPATIBLE[target]}:
+    if compatible is None:
+        compatible = board_compatible()
+    if compatible.intersection(COMPATIBLE.values()) != {COMPATIBLE[target]}:
         raise ValueError(f"device tree compatible does not identify {target}")
 
     pins = config["files"]
@@ -123,7 +138,12 @@ def output_path(path, root):
     return parent / path.name
 
 
-def run_benchmark(root, script, template, outputs):
+def run_benchmark(root, script, template, outputs, *, pin_rock_5t=False):
+    command_prefix = []
+    if pin_rock_5t:
+        if not ROCK_5T_AFFINITY.issubset(os.sched_getaffinity(0)):
+            raise ValueError("the default ROCK 5T benchmark requires CPUs 4–7 in the process affinity")
+        command_prefix = ["taskset", "-c", "4-7"]
     with ExitStack() as rollback:
         with ExitStack() as cleanup:
             staging = {}
@@ -133,7 +153,7 @@ def run_benchmark(root, script, template, outputs):
                         TemporaryDirectory(prefix=".es3-benchmark-", dir=destination.parent)
                     ))
             staged = {token: staging[path.parent] / path.name for token, path in outputs.items()}
-            command = [sys.executable, "-B", str(root / script)]
+            command = [*command_prefix, sys.executable, "-B", str(root / script)]
             command.extend(str(root / arg.removeprefix("{bundle}/")) if arg.startswith("{bundle}/")
                            else str(staged.get(arg, arg)) for arg in template)
             result = subprocess.run(command, cwd=root, check=False)
@@ -154,14 +174,20 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("verify", help="verify the profile, board and bundle inventory")
-    check.add_argument("profile", type=Path)
     bench = commands.add_parser("benchmark", help="verify the bundle and run its frozen benchmark")
-    bench.add_argument("profile", type=Path)
+    for command in (check, bench):
+        command.add_argument("profile", type=Path, nargs="?", help="explicit profile path")
+        command.add_argument("--profiles-dir", type=Path,
+                             help="directory of default bundles (defaults to ~/es3rk/profiles)")
     bench.add_argument("--report", type=Path, required=True)
     bench.add_argument("--masks", type=Path)
     args = parser.parse_args(argv)
     try:
-        root, target, script, template, count = verify(args.profile)
+        if args.profile is not None and args.profiles_dir is not None:
+            raise ValueError("--profiles-dir applies only when no explicit profile is given")
+        compatible = board_compatible()
+        profile = args.profile if args.profile is not None else default_profile(args.profiles_dir, compatible)
+        root, target, script, template, count = verify(profile, compatible=compatible)
         if args.command == "verify":
             print(f"Verified {target} bundle ({count} files): {root}")
             return 0
@@ -173,7 +199,8 @@ def main(argv=None):
             outputs["{masks}"] = output_path(args.masks, root)
             if args.masks.suffix != ".npz" or outputs["{masks}"] == outputs["{report}"]:
                 raise ValueError("mask output must end in .npz and differ from report")
-        return run_benchmark(root, script, template, outputs)
+        pin_rock_5t = args.profile is None and target == "rk3588" and b"radxa,rock-5t" in compatible
+        return run_benchmark(root, script, template, outputs, pin_rock_5t=pin_rock_5t)
     except (OSError, ValueError) as error:
         print(f"deployment: {error}", file=sys.stderr)
         return 1

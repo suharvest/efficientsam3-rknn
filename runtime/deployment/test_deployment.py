@@ -22,7 +22,7 @@ class DeploymentTests(unittest.TestCase):
         self.enterContext(patch.object(deployment, "DEVICE_TREE", compatible))
         self.profile = self.make_bundle("current", "current artifact")
 
-    def make_bundle(self, name, contents):
+    def make_bundle(self, name, contents, target="rk3588"):
         root = self.directory / name
         root.mkdir()
         files = {
@@ -41,11 +41,79 @@ class DeploymentTests(unittest.TestCase):
         profile = root / "profile.json"
         profile.write_text(json.dumps({
             "schema_version": 1,
-            "target": "rk3588",
+            "target": target,
             "files": {filename: hashlib.sha256(data.encode()).hexdigest() for filename, data in files.items()},
             "benchmark": {"entrypoint": "launcher.py", "argv": ["{bundle}/model.rknn", "{report}"]},
         }))
         return profile
+
+    def test_default_profile_for_each_board_and_default_home(self):
+        for target, name in (("rk3576", "rk3576-hybrid-dma"), ("rk3588", "rk3588-fp16-r1")):
+            with self.subTest(target=target):
+                compatible = {f"rockchip,{target}".encode()}
+                deployment.DEVICE_TREE.write_bytes(b"board,vendor\0" + next(iter(compatible)) + b"\0")
+                profile = self.make_bundle(name, f"{target} artifact", target=target)
+                with patch.object(deployment.Path, "home", return_value=self.directory):
+                    self.assertEqual(deployment.default_profile(None, compatible),
+                                     self.directory / "es3rk" / "profiles" / name / "profile.json")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(deployment.main(["verify", "--profiles-dir", str(self.directory)]), 0)
+                self.assertIn(str(profile.parent), output.getvalue())
+
+    def test_default_rejects_unknown_ambiguous_and_conflicting_override(self):
+        for compatible in (b"rockchip,rk3568\0", b"rockchip,rk3576\0rockchip,rk3588\0"):
+            deployment.DEVICE_TREE.write_bytes(compatible)
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.assertEqual(deployment.main(["verify", "--profiles-dir", str(self.directory)]), 1)
+            self.assertIn("exactly one supported Rockchip target", output.getvalue())
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual(deployment.main(["verify", str(self.profile),
+                                              "--profiles-dir", str(self.directory)]), 1)
+        self.assertIn("--profiles-dir applies only", output.getvalue())
+
+    def test_affinity_applies_only_to_default_on_exact_rock_5t(self):
+        self.make_bundle("rk3588-fp16-r1", "default ROCK 5T artifact")
+        child = deployment.subprocess.run
+
+        for board, explicit, expected_pin in (
+                (b"radxa,rock-5t", False, True),
+                (b"radxa,rock-5t", True, False),
+                (b"radxa,rock-5t-other", False, False)):
+            with self.subTest(board=board, explicit=explicit):
+                deployment.DEVICE_TREE.write_bytes(board + b"\0rockchip,rk3588\0")
+                report = self.directory / f"{board.decode().replace(',', '-')}-{explicit}.json"
+                profile_args = [str(self.profile)] if explicit else ["--profiles-dir", str(self.directory)]
+                args = ["benchmark", *profile_args, "--report", str(report)]
+
+                def run_child(command, **kwargs):
+                    if expected_pin:
+                        self.assertEqual(command[:3], ["taskset", "-c", "4-7"])
+                        command = command[3:]
+                    else:
+                        self.assertNotIn("taskset", command)
+                    return child(command, **kwargs)
+
+                with (patch.object(deployment.subprocess, "run", side_effect=run_child),
+                      patch.object(deployment.os, "sched_getaffinity", return_value=set(range(8)), create=True)):
+                    self.assertEqual(deployment.main(args), 0)
+                self.assertEqual(report.read_text(), "current artifact" if explicit else "default ROCK 5T artifact")
+
+    def test_default_rock_5t_rejects_unavailable_cpus_before_launch(self):
+        self.make_bundle("rk3588-fp16-r1", "default ROCK 5T artifact")
+        deployment.DEVICE_TREE.write_bytes(b"radxa,rock-5t\0rockchip,rk3588\0")
+        report = self.directory / "report.json"
+        stderr = io.StringIO()
+        with (patch.object(deployment.subprocess, "run") as run,
+              patch.object(deployment.os, "sched_getaffinity", return_value={0, 1, 2, 3, 4, 5, 6}, create=True),
+              contextlib.redirect_stderr(stderr)):
+            self.assertEqual(deployment.main(["benchmark", "--profiles-dir", str(self.directory),
+                                              "--report", str(report)]), 1)
+            run.assert_not_called()
+        self.assertIn("requires CPUs 4–7", stderr.getvalue())
+        self.assertFalse(report.exists())
 
     def test_verified_bundle_and_explicit_rollback_use_same_launcher(self):
         previous = self.make_bundle("previous", "previous artifact")
