@@ -1,0 +1,65 @@
+{
+  "board": "Radxa ROCK 5T (RK3588)",
+  "profile": "rk3588-fp16-r1",
+  "resolution": [
+    1008,
+    1008
+  ],
+  "format": "FP16",
+  "npu_core_mask": 7,
+  "schedule": [
+    "a1",
+    "b1",
+    "b2",
+    "a2"
+  ],
+  "runs": {
+    "a1": {
+      "cpus": "0-7",
+      "p95_ms": 1934.780568
+    },
+    "b1": {
+      "cpus": "4-7",
+      "p95_ms": 1885.984898
+    },
+    "b2": {
+      "cpus": "4-7",
+      "p95_ms": 1862.744815
+    },
+    "a2": {
+      "cpus": "0-7",
+      "p95_ms": 2062.075501
+    }
+  },
+  "default": {
+    "samples": 40,
+    "p95_ms": 2062.075501,
+    "max_ms": 2146.465591,
+    "samples_at_or_above_2000_ms": 4,
+    "median_stage_ms": {
+      "image_run_ms": 287.08821699768305,
+      "neck_run_ms": 562.0966410040855,
+      "head_run_ms": 720.1493889987469,
+      "postprocess_ms": 50.124967
+    }
+  },
+  "pinned": {
+    "samples": 40,
+    "p95_ms": 1885.984898,
+    "max_ms": 1947.062115,
+    "samples_at_or_above_2000_ms": 0,
+    "median_stage_ms": {
+      "image_run_ms": 268.86129649728537,
+      "neck_run_ms": 538.5768750011921,
+      "head_run_ms": 698.4988069981337,
+      "postprocess_ms": 50.9142265
+    }
+  },
+  "quality": {
+    "all_four_runs_pass": true,
+    "pinned_pairs": 180,
+    "min_box_iou": 0.9864066083648773,
+    "min_mask_iou": 0.9908915525475189,
+    "max_abs_score_delta_all_runs": 0.022914648056030273
+  }
+}

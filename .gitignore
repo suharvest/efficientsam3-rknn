@@ -15,3 +15,10 @@ models/*.json
 data/
 data/
 check*_*.onnx
+
+# Local model build and benchmark artifacts
+*.onnx
+*.rknn
+*.npy
+*.npz
+*.log
