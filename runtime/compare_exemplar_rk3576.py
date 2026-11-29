@@ -12,6 +12,8 @@ Board reports and exports must come from the same benchmark process. Without
 an independent host reference the gate stays incomplete. With two --all-masks
 archives, compare every measured pair by case and ordinal. Legacy final-pass
 archives provide incomplete evidence when their outputs vary between passes.
+Strict parity requires both runs to archive every measured pass and compares
+matched probabilities as well as instance presence and mask geometry.
 """
 
 import argparse
@@ -24,11 +26,15 @@ from zipfile import BadZipFile
 
 import numpy as np
 
-from bench_exemplar_rk3576 import array_content, measured_mask_prefix, sha256
+if __package__:
+    from .bench_exemplar_rk3576 import array_content, measured_mask_prefix, sha256
+else:
+    from bench_exemplar_rk3576 import array_content, measured_mask_prefix, sha256
 
 
 MATCH_IOU = 0.5
 PARITY_IOU = 0.95
+PARITY_MAX_ABS_SCORE_DELTA = 0.05
 ARRAY_NAMES = ("boxes", "scores", "masks")
 
 
@@ -39,6 +45,8 @@ def arguments():
         parser.add_argument(name, type=Path)
     parser.add_argument("--reference-report", type=Path)
     parser.add_argument("--reference-npz", type=Path)
+    parser.add_argument("--strict-parity", action="store_true",
+                        help="require all measured masks, one-to-one instances, and matched score delta <= 0.05")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if (args.reference_report is None) != (args.reference_npz is None):
@@ -221,13 +229,27 @@ def reference_metrics(left, right):
     return matches
 
 
-def compare_pair(baseline, candidate, host):
+def compare_pair(baseline, candidate, host, *, strict_parity=False):
     parity = describe_matches(baseline, candidate)
     issues = []
     if parity["unmatched_right"]:
         issues.append("candidate has predictions unmatched to v4")
     if any(min(pair["box_iou"], pair["mask_iou"]) < PARITY_IOU for pair in parity["pairs"]):
         issues.append(f"candidate-v4 pair box or mask IoU is below {PARITY_IOU}")
+    if strict_parity:
+        if parity["unmatched_left"]:
+            issues.append("candidate is missing instances present in v4")
+        for output in (baseline, candidate):
+            scores = output["scores"]
+            if ((scores < 0) | (scores > 1)).any():
+                raise ValueError("strict parity requires detection probabilities in [0, 1]")
+        for pair in parity["pairs"]:
+            pair["abs_score_delta"] = abs(float(baseline["scores"][pair["left"]])
+                                          - float(candidate["scores"][pair["right"]]))
+        maximum = max((pair["abs_score_delta"] for pair in parity["pairs"]), default=None)
+        parity["max_abs_score_delta"] = maximum
+        if maximum is not None and maximum > PARITY_MAX_ABS_SCORE_DELTA:
+            issues.append(f"candidate-v4 pair score delta exceeds {PARITY_MAX_ABS_SCORE_DELTA}")
     result = {"candidate_vs_v4": parity, "issues": issues}
     if host is not None:
         v4_ref = reference_metrics(baseline, host)
@@ -249,7 +271,7 @@ def compare_pair(baseline, candidate, host):
     return result
 
 
-def compare_case(name, before, after, reference, npzs, all_measured):
+def compare_case(name, before, after, reference, npzs, all_measured, *, strict_parity=False):
     runs = (before, after) if reference is None else (before, after, reference)
     if len({run["fixture"] for run in runs}) != 1:
         raise ValueError(f"{name}: image hash or exemplar box differs across reports")
@@ -268,7 +290,7 @@ def compare_case(name, before, after, reference, npzs, all_measured):
             mask_size = baseline["masks"].shape[1:]
         if baseline["masks"].shape[1:] != mask_size or candidate["masks"].shape[1:] != mask_size:
             raise ValueError(f"{name}: full-size mask dimensions differ across reports or passes")
-        pair = compare_pair(baseline, candidate, host)
+        pair = compare_pair(baseline, candidate, host, strict_parity=strict_parity)
         pair["ordinal"] = ordinal
         paired.append(pair)
         del baseline, candidate
@@ -303,6 +325,9 @@ def compare_open(args, stack):
         args.candidate_report, args.candidate_npz, stack, True)
     if all_base != all_cand:
         raise ValueError("both runs must use the same mask archive mode")
+    strict_parity = getattr(args, "strict_parity", False)
+    if strict_parity and not all_base:
+        raise ValueError("strict parity requires both runs to use --all-masks")
     if all_base:
         base_manifest = baseline_report["manifest"]["sha256"]
         cand_manifest = candidate_report["manifest"]["sha256"]
@@ -328,7 +353,7 @@ def compare_open(args, stack):
         raise ValueError("case names differ across reports")
     cases = {
         key: compare_case(key, base, candidate[key], None if reference is None else reference[key],
-                          (base_npz, cand_npz, host_npz), all_base)
+                          (base_npz, cand_npz, host_npz), all_base, strict_parity=strict_parity)
         for key, base in baseline.items()
     }
     checked = all(case["evaluated_outputs_pass"] for case in cases.values())
@@ -338,7 +363,7 @@ def compare_open(args, stack):
         status = "failed"
     elif complete:
         status = "pass"
-    return {
+    result = {
         "status": status,
         "mask_archive_mode": "all_measured" if all_base else "last",
         "independent_reference_present": reference is not None,
@@ -347,6 +372,16 @@ def compare_open(args, stack):
         "diagnostic_checks_pass": checked, "box_match_iou": MATCH_IOU,
         "v4_pair_iou": PARITY_IOU, "cases": cases,
     }
+    if strict_parity:
+        deltas = (sample["candidate_vs_v4"]["max_abs_score_delta"]
+                  for case in cases.values() for sample in case["samples"])
+        result["strict_parity"] = {
+            "one_to_one_instances_required": True,
+            "max_allowed_abs_matched_score_delta": PARITY_MAX_ABS_SCORE_DELTA,
+            "max_observed_abs_matched_score_delta": max((delta for delta in deltas if delta is not None),
+                                                        default=None),
+        }
+    return result
 
 
 def compare(args):
