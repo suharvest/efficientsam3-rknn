@@ -1,5 +1,15 @@
 # Frozen deployment bundles
 
+## Run the default v2 bundle
+
+Follow the [default bundle download and quickstart](../../README.md#run-the-default-bundle). Run `bash reproduce.sh` from the extracted outer bundle. It verifies and extracts the archive for the board's SoC, checks the full profile after fetching fixtures, and uses that profile's pinned runtime arguments. On ROCK 5T the implicit selector binds the benchmark to CPUs 4–7.
+
+The entry point prints both the selected package directory and the result directory. To compare a replay with the bundled board baseline and independent FP32 reference, run `bash /path/to/selected-package/verify-quality.sh /path/to/results`. This command uses `uv`, NumPy and SciPy.
+
+For offline reproduction, set `ES3_FIXTURES_DIR` to an existing directory containing the three pinned JPEGs. The board package's fixture fetcher checks those files against the same hashes as the online download. Set `ES3_PYTHON` to an installed interpreter with the board dependencies if they are unavailable in the system Python.
+
+## Run the v1 bundle
+
 Download `efficientsam3-rknn-models-audit-candidate.tar.gz` from the [rk-models-v1 release](https://github.com/suharvest/efficientsam3-rknn/releases/tag/rk-models-v1). Extract it to a new directory on the board. The archive root contains the two default profile directories and the SAM license notice. It includes the model graphs, native bridges, local Python code and the benchmark fixture manifest. The included script fetches and verifies the three upstream JPEGs. Install the board's RKNN Lite2 2.3.2 and system `librknnrt.so` separately. The benchmark Python environment also needs NumPy and Pillow. The RK3576 hybrid profile additionally uses ONNX Runtime 1.24.4.
 
 Run from the repository root. Omit the profile path to select the default for the detected SoC. The launcher looks under `~/es3rk/profiles` unless `--profiles-dir` specifies the parent directory of the extracted bundles.
@@ -39,6 +49,8 @@ The JSON profile lives directly inside the bundle directory. Refer to the bundle
 The benchmark uses the launcher's Python interpreter, its installed dependencies, and the benchmark's selected system runtime libraries. Record the measured host environment alongside the verification results. System dependencies are outside the bundle hash inventory.
 
 ## Board profiles
+
+The table describes v1 and its rollback profiles. The v2 archive uses the same canonical directory names inside its isolated package. Its manifests pin the new files and scheduling.
 
 | Board | Bundle under `~/es3rk/profiles` | Purpose |
 | --- | --- | --- |
