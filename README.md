@@ -17,12 +17,13 @@ The RK3576 hybrid profile overlaps CPU decoding with NPU segmentation, prealloca
 
 ## Run an existing bundle
 
-Download `efficientsam3-rknn-defaults-v1.tar.gz` from the private [rk-defaults-v1 release](https://github.com/suharvest/efficientsam3-rknn/releases/tag/rk-defaults-v1) and extract it on the target board. The archive includes both default profiles, the model graphs, bridge libraries and benchmark fixtures. Use Python 3.11 or later with the installed RKNN runtime and board dependencies listed in [deployment](runtime/deployment/README.md).
+Download `efficientsam3-rknn-models-audit-candidate.tar.gz` from the [rk-models-v1 release](https://github.com/suharvest/efficientsam3-rknn/releases/tag/rk-models-v1) and extract it on the target board. The archive includes both default profiles, the model graphs, bridge libraries and the benchmark fixture manifest. The included script fetches and verifies the three upstream JPEGs. Use Python 3.11 or later with the installed RKNN runtime and board dependencies listed in [deployment](runtime/deployment/README.md).
 
 ```sh
 profiles_dir=$(mktemp -d)
 results_dir=$(mktemp -d)
-tar -xzf efficientsam3-rknn-defaults-v1.tar.gz -C "$profiles_dir"
+tar -xzf efficientsam3-rknn-models-audit-candidate.tar.gz -C "$profiles_dir"
+"$profiles_dir/tools/fetch-benchmark-fixtures.sh" "$profiles_dir"
 python3 -B -m runtime.deployment benchmark --profiles-dir "$profiles_dir" \
     --report "$results_dir/run.json" --masks "$results_dir/run.npz"
 ```

@@ -1,13 +1,14 @@
 # Frozen deployment bundles
 
-Download `efficientsam3-rknn-defaults-v1.tar.gz` from the private [rk-defaults-v1 release](https://github.com/suharvest/efficientsam3-rknn/releases/tag/rk-defaults-v1). Extract it to a new directory on the board. The archive root contains the two default profile directories and the SAM license notice. It includes the model graphs, native bridges, local Python code and benchmark fixtures. Install the board's RKNN Lite2 2.3.2 and system `librknnrt.so` separately. The benchmark Python environment also needs NumPy and Pillow. The RK3576 hybrid profile additionally uses ONNX Runtime 1.24.4.
+Download `efficientsam3-rknn-models-audit-candidate.tar.gz` from the [rk-models-v1 release](https://github.com/suharvest/efficientsam3-rknn/releases/tag/rk-models-v1). Extract it to a new directory on the board. The archive root contains the two default profile directories and the SAM license notice. It includes the model graphs, native bridges, local Python code and the benchmark fixture manifest. The included script fetches and verifies the three upstream JPEGs. Install the board's RKNN Lite2 2.3.2 and system `librknnrt.so` separately. The benchmark Python environment also needs NumPy and Pillow. The RK3576 hybrid profile additionally uses ONNX Runtime 1.24.4.
 
 Run from the repository root. Omit the profile path to select the default for the detected SoC. The launcher looks under `~/es3rk/profiles` unless `--profiles-dir` specifies the parent directory of the extracted bundles.
 
 ```sh
 profiles_dir=$(mktemp -d)
 results_dir=$(mktemp -d)
-tar -xzf efficientsam3-rknn-defaults-v1.tar.gz -C "$profiles_dir"
+tar -xzf efficientsam3-rknn-models-audit-candidate.tar.gz -C "$profiles_dir"
+"$profiles_dir/tools/fetch-benchmark-fixtures.sh" "$profiles_dir"
 python3 -B -m runtime.deployment verify --profiles-dir "$profiles_dir"
 python3 -B -m runtime.deployment benchmark --profiles-dir "$profiles_dir" \
     --report "$results_dir/run.json" --masks "$results_dir/run.npz"
